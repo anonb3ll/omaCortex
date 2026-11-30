@@ -4,7 +4,9 @@ mod api;
 mod browser;
 mod collectors;
 mod config;
+mod crypt;
 mod daemon;
+mod keyring;
 mod llm;
 mod mcp;
 mod privacy;
@@ -251,6 +253,14 @@ enum Cmd {
         #[arg(long)]
         path: bool,
     },
+    /// Encrypt the database with SQLCipher; the key goes to your keyring
+    Encrypt,
+    /// Turn an encrypted database back into a plain SQLite file
+    Decrypt {
+        /// Keep the key in the keyring (an encrypted backup still needs it)
+        #[arg(long)]
+        keep_key: bool,
+    },
     /// Check sensors, model and permissions
     Doctor {
         #[arg(long)]
@@ -392,6 +402,14 @@ fn enabled_sensors(windows: bool, media: bool, files: bool, browser: bool) -> St
     }
 }
 
+fn encryption_phrase(encrypted: bool) -> &'static str {
+    if encrypted {
+        "encrypted (SQLCipher, key in your keyring)"
+    } else {
+        "plain SQLite file (`omacortex encrypt` encrypts it)"
+    }
+}
+
 fn retention_phrase(days: Option<u64>) -> String {
     match days {
         Some(0) | None => "forever".to_string(),
@@ -518,6 +536,7 @@ fn run(cmd: Cmd) -> Res<i32> {
                 s["db_bytes"].as_u64().unwrap_or(0) / 1024,
                 s["oldest"].as_str().unwrap_or("-")
             );
+            println!("database: {}", encryption_phrase(s["encrypted"] == true));
             println!(
                 "retention: window history {}, library (media, pages, files, notes) {}",
                 retention_phrase(s["retention_days"].as_u64()),
@@ -1005,6 +1024,32 @@ fn run(cmd: Cmd) -> Res<i32> {
             }
             Ok(0)
         }
+        Cmd::Encrypt => {
+            let cfg = Config::load();
+            match crypt::encrypt(&cfg.paths, &keyring::SecretTool::system()) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    Ok(0)
+                }
+                Err(e) => {
+                    eprintln!("omacortex: encrypt: {e}");
+                    Ok(1)
+                }
+            }
+        }
+        Cmd::Decrypt { keep_key } => {
+            let cfg = Config::load();
+            match crypt::decrypt(&cfg.paths, &keyring::SecretTool::system(), keep_key) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    Ok(0)
+                }
+                Err(e) => {
+                    eprintln!("omacortex: decrypt: {e}");
+                    Ok(1)
+                }
+            }
+        }
         Cmd::Doctor { json } => doctor(json),
     }
 }
@@ -1094,6 +1139,7 @@ const ANCHOR_MODEL: &str = "troubleshooting-no-local-model";
 const ANCHOR_CONSENT: &str = "troubleshooting-consent";
 const ANCHOR_DAEMON: &str = "troubleshooting-daemon";
 const ANCHOR_DATABASE: &str = "troubleshooting-database-permissions";
+const ANCHOR_ENCRYPTION: &str = "troubleshooting-encryption";
 
 const FAIL_HYPRLAND: &str = "no running Hyprland instance";
 const FAIL_BUSCTL: &str = "missing";
@@ -1188,35 +1234,65 @@ fn doctor(as_json: bool) -> Res<i32> {
         ),
         Err(e) => add("local model", false, format!("optional: {e}"), ANCHOR_MODEL),
     }
-    let c = Cortex::open(cfg, timeutil::system_clock())?;
-    let s = c.status()?;
+    let db = cfg.paths.db();
+    let encrypted = crypt::is_encrypted(&db);
+    let paths = cfg.paths.clone();
+    let opened = Cortex::open(cfg, timeutil::system_clock());
+    match (&opened, encrypted) {
+        (Ok(_), true) => add(
+            "encryption",
+            true,
+            "on: SQLCipher, key read from the keyring".into(),
+            ANCHOR_ENCRYPTION,
+        ),
+        (Err(e), true) => add("encryption", false, e.to_string(), ANCHOR_ENCRYPTION),
+        (_, false) => add(
+            "encryption",
+            true,
+            "off: plain SQLite file (`omacortex encrypt`)".into(),
+            ANCHOR_ENCRYPTION,
+        ),
+    }
+    let consent = match &opened {
+        Ok(c) => c.state.read().consent,
+        Err(_) => {
+            state::State::new(paths.clone(), timeutil::system_clock())
+                .read()
+                .consent
+        }
+    };
     add(
         "consent",
-        s["consent"] == true,
-        if s["consent"] == true {
+        consent,
+        if consent {
             "enabled".into()
         } else {
             FAIL_CONSENT.into()
         },
         ANCHOR_CONSENT,
     );
+    let running = daemon::is_running(&paths);
     add(
         "daemon",
-        s["daemon"] == true,
-        if s["daemon"] == true {
+        running,
+        if running {
             "running".into()
         } else {
             FAIL_DAEMON.into()
         },
         ANCHOR_DAEMON,
     );
-    let mode = std::fs::metadata(c.cfg.paths.db())?.permissions().mode() & 0o777;
+    let mode = std::fs::metadata(&db)?.permissions().mode() & 0o777;
     add(
         "database permissions",
         mode == 0o600,
-        format!("{} {mode:o}", c.cfg.paths.db().display()),
+        format!("{} {mode:o}", db.display()),
         ANCHOR_DATABASE,
     );
+    if let (Err(_), false) = (&opened, encrypted) {
+        // A plain file that does not open is a real failure, as before.
+        opened?;
+    }
     if as_json {
         print_json(
             &checks
@@ -1521,6 +1597,11 @@ mod tests {
                 "optional:",
             ),
             ("cortex.db 644", ANCHOR_DATABASE, "0600"),
+            (
+                "cortex.db is encrypted, but its key could not be read: the keyring is locked",
+                ANCHOR_ENCRYPTION,
+                "is encrypted, but its key could not be read",
+            ),
         ];
         for (detail, anchor, documented) in dynamic {
             let msg = doctor_detail(false, detail, anchor);
@@ -1540,6 +1621,7 @@ mod tests {
             ANCHOR_MODEL,
             ANCHOR_CONSENT,
             ANCHOR_DAEMON,
+            ANCHOR_ENCRYPTION,
             ANCHOR_DATABASE,
         ] {
             assert!(

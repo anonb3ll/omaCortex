@@ -14,7 +14,7 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 libc = "0.2"
 quick-xml = "0.42"
 regex-lite = "0.1"
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.40", features = ["bundled-sqlcipher-vendored-openssl"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = { version = "0.8", default-features = false, features = ["parse"] }

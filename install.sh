@@ -10,7 +10,8 @@
 #                              (only if you do not enable the shell plugin)
 #   ./install.sh --uninstall
 #
-# Building needs Rust 1.89 or newer and a C compiler (cc, gcc, or clang).
+# Building needs Rust 1.89 or newer, a C compiler (cc, gcc, or clang), make
+# and perl (the bundled SQLCipher and OpenSSL sources are compiled in).
 # It never grants consent: recording starts only after `omacortex enable`.
 set -eu
 
@@ -53,10 +54,10 @@ done
 
 tool_advice() {
   cat <<EOF
-Install Rust 1.89 or newer (https://rustup.rs) and a C compiler. Examples:
-  sudo pacman -S rust base-devel
-  sudo apt install rustc cargo build-essential
-  sudo dnf install rust cargo gcc
+Install Rust 1.89 or newer (https://rustup.rs), a C compiler, make and perl. Examples:
+  sudo pacman -S rust base-devel perl
+  sudo apt install rustc cargo build-essential perl
+  sudo dnf install rust cargo gcc make perl
 Or skip the build and use the release binary: ./install.sh --download
 EOF
 }
@@ -99,6 +100,13 @@ require_build_tools() {
     tool_advice >&2
     exit 1
   fi
+  for tool in make perl; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+      printf 'install.sh: %s was not found. The build compiles the bundled OpenSSL sources with it.\n' "$tool" >&2
+      tool_advice >&2
+      exit 1
+    fi
+  done
 }
 
 build() {

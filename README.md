@@ -43,6 +43,11 @@ timeline across every app, kept on your machine.
   read, opened and noted is kept for a year so a title can still be found
   months later (both are settings). Deleted rows are overwritten
   (`secure_delete`), and `forget --all` also vacuums the file.
+- **Optional encryption at rest.** `omacortex encrypt` turns the database
+  into a SQLCipher file whose random key is kept in your desktop keyring.
+  It protects a stolen or discarded disk, a copied file and backups, not
+  your data from programs running in your unlocked session. See
+  [Encryption at rest](#encryption-at-rest).
 - **Agents can read, not erase or resume.** The MCP server is read-only apart
   from adding notes (which you can turn off). It cannot delete history,
   change privacy settings or resume a paused recorder.
@@ -60,12 +65,13 @@ omarchy plugin add https://github.com/anonb3ll/omaCortex --enable
 This adds the bar icon. The recorder itself is a small Rust binary, so the
 first time you open the panel it offers **Install recorder**, which runs
 `install.sh` in a terminal. If `cargo` is on `PATH` it builds. That build
-needs Rust 1.89 or newer and a C compiler (`cc`, `gcc`, or `clang`), because
-SQLite is compiled in, and it stops with install advice when either is
-missing. Otherwise it downloads the release binary for your architecture and
-checks its sha256. Examples: `sudo pacman -S rust base-devel`,
-`sudo apt install rustc cargo build-essential`,
-`sudo dnf install rust cargo gcc`. Then press **Start recording**.
+needs Rust 1.89 or newer, a C compiler (`cc`, `gcc`, or `clang`), `make` and
+`perl`, because SQLite, SQLCipher and OpenSSL's crypto library are compiled
+in, and it stops with install advice when one is missing. Otherwise it
+downloads the release binary for your architecture and checks its sha256.
+Examples: `sudo pacman -S rust base-devel perl`,
+`sudo apt install rustc cargo build-essential perl`,
+`sudo dnf install rust cargo gcc make perl`. Then press **Start recording**.
 
 Or do both steps from a terminal:
 
@@ -141,6 +147,7 @@ at the top of [`src/browser.rs`](src/browser.rs).
 | `omacortex ask "when did I last look at the Q3 budget?"` | Ask your local model |
 | `omacortex forget --last 15m` | Delete recent activity |
 | `omacortex export > history.jsonl` | Everything, as JSON lines |
+| `omacortex encrypt` / `decrypt [--keep-key]` | Encrypt the database with a key in your keyring, or make it plain again |
 | `omacortex browser install` / `status` / `uninstall` | Connect a browser so pages are remembered |
 | `omacortex doctor` | Check sensors, model and permissions. A failed line points at [Requirements and troubleshooting](#requirements-and-troubleshooting) |
 
@@ -157,6 +164,56 @@ many times and for how long.
 
 After a break, `omacortex now` and the panel also show what you were doing
 just before you stepped away, so you can pick the thread up again.
+
+## Encryption at rest
+
+The database is a plain SQLite file unless you encrypt it:
+
+```bash
+omacortex encrypt
+```
+
+This makes 32 random bytes, stores them in your desktop's Secret Service
+keyring (gnome-keyring, KeePassXC and others) as *omaCortex database key*,
+reads them back to check they were stored exactly, and copies the database
+into a SQLCipher file encrypted with that key. The copy is checked (SQLite's
+integrity check and the row count of every table) before it replaces the
+original. If any step fails, the original file is left as it was. The
+recorder must be stopped first; the command tells you how. The keyring is
+reached with `secret-tool` (from libsecret), so that program must be
+installed.
+
+From then on every part of omaCortex (recorder, commands, panel, MCP
+server, browser connection) reads the key from the keyring when it opens
+the file. Whether the database is encrypted is decided by the file itself,
+not by a setting. When the key cannot be read, because the keyring is
+locked, no Secret Service is running, or the entry is gone, omaCortex
+stops with an error that names the cause. It does not start a new
+unencrypted file beside the encrypted one. `omacortex decrypt` reverses
+it and deletes the key from the keyring once the plain copy is checked and
+in place (`--keep-key` keeps it, for encrypted backups).
+
+What it protects, and what it does not:
+
+- **It protects** the database on a disk that is stolen, lost or thrown
+  away, a copy of the file, and backups of it: without the keyring entry
+  the file is unreadable.
+- **It does not protect** against malware, or any other program running as
+  you, while your session is unlocked. Any process in your session can ask
+  the unlocked keyring for the key, as omaCortex itself does. Covering that
+  case takes hardware-backed key protection (Microsoft Recall, for
+  comparison, needed a TPM, a secure enclave and Windows Hello for it),
+  which omaCortex does not have.
+- **Old plaintext can survive.** After `encrypt`, pieces of the earlier
+  unencrypted file may remain in free disk blocks or in SSD remapping until
+  they are overwritten. Full-disk encryption is the stronger first step;
+  this is an addition to it, not a replacement.
+- **Losing the key loses the history.** If the keyring entry is deleted, or
+  the keyring itself is lost or reset, the database cannot be read by
+  anyone, including you. Back up your keyring if you back up the database.
+
+Encryption does not make the database "secure"; it narrows who can read
+it, as the file's `0600` permissions do.
 
 ## Local model
 
@@ -337,6 +394,27 @@ recording*. Until then doctor reports:
 
 History you already have is kept across `disable` and `enable`.
 
+<a id="troubleshooting-encryption"></a>
+
+### Encrypted database cannot be opened
+
+An encrypted database opens only with its key from the keyring. When the
+key cannot be read, every command and the recorder stop, and doctor
+reports:
+
+```
+!!  encryption             …/cortex.db is encrypted, but its key could not be read: the keyring is locked; … (README#troubleshooting-encryption)
+```
+
+The text after `could not be read:` names the cause. *The keyring is
+locked*: unlock it (logging in to the desktop normally does) and retry.
+*No Secret Service is running*: start gnome-keyring or your keyring
+manager. *`secret-tool` is not installed*: install libsecret. *The keyring
+has no omaCortex database key*: the entry is gone, and without it the
+database cannot be decrypted; restore the keyring from a backup. *The key
+in the keyring does not open*: the entry holds a different key than the
+one the file was encrypted with.
+
 <a id="troubleshooting-daemon"></a>
 
 ### Daemon is not running
@@ -381,15 +459,17 @@ recently-used.xbel ─────┘                    ▲                    
   focus stops counting; media keeps counting, because you may be watching.
 - **Crash safety**: a heartbeat every 30 s closes any span a crash left open.
 
-One Rust binary (about 2.6 MB, linked only against libc) for the recorder,
-CLI and MCP server, and QML for the panel. The daemon idles at about 5 MB of
+One Rust binary (about 7.5 MB with SQLite, SQLCipher and OpenSSL's crypto
+library compiled in, linked only against libc) for the recorder, CLI and
+MCP server, and QML for the panel. The daemon idles at about 5 MB of
 memory and no measurable CPU; it uses plain threads, no async runtime, no TLS
-stack and no D-Bus library. The database schema is the same one 0.1 wrote.
+and no D-Bus library (the keyring is reached through `secret-tool`, as media
+is through `busctl`). The database schema is the same one 0.1 wrote.
 
 ## Develop
 
-Building and the tests need Rust 1.89 or newer and a C compiler (`cc`, `gcc`,
-or `clang`). These are the same checks CI runs:
+Building and the tests need Rust 1.89 or newer, a C compiler (`cc`, `gcc`,
+or `clang`), `make` and `perl`. These are the same checks CI runs:
 
 ```bash
 cargo fmt --check

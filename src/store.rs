@@ -18,8 +18,6 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -230,19 +228,30 @@ pub struct Store {
 type Res<T> = rusqlite::Result<T>;
 
 impl Store {
-    pub fn open(path: &Path, clock: Clock) -> Res<Self> {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // Create the file 0600 before SQLite opens it.
-        let _ = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path);
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        let conn = Connection::open(path)?;
-        Self::init(conn, Some(path.to_string_lossy().into_owned()), clock)
+    /// Open the database at `path`: a plain file as it is, an encrypted one
+    /// with its key from the desktop keyring (see `crypt`).
+    pub fn open(path: &Path, clock: Clock) -> crate::api::Res<Self> {
+        Self::open_with(path, clock, &crate::keyring::SecretTool::system())
+    }
+
+    pub fn open_with(
+        path: &Path,
+        clock: Clock,
+        keys: &dyn crate::keyring::Keyring,
+    ) -> crate::api::Res<Self> {
+        let conn = crate::crypt::connect(path, keys)?;
+        Ok(Self::init(
+            conn,
+            Some(path.to_string_lossy().into_owned()),
+            clock,
+        )?)
+    }
+
+    /// Whether the file on disk is encrypted. False for an in-memory store.
+    pub fn encrypted(&self) -> bool {
+        self.path
+            .as_deref()
+            .is_some_and(|p| crate::crypt::is_encrypted(Path::new(p)))
     }
 
     #[cfg(test)]
@@ -801,6 +810,7 @@ impl Store {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -58,7 +58,11 @@ because it does not trust what a browser extension sends.
 
 ## Where it lives
 
-- `~/.local/share/omacortex/cortex.db`: the only copy, mode `0600`.
+- `~/.local/share/omacortex/cortex.db`: the only copy, mode `0600`. A plain
+  SQLite file, or a SQLCipher file if you ran `omacortex encrypt`.
+- If you encrypted it: its key, as one keyring entry labelled *omaCortex
+  database key* (attributes `application=omacortex`, `item=database-key`)
+  in your desktop's Secret Service keyring.
 - `~/.local/state/omacortex/`: consent, pause state, the daemon lock and a
   control socket, all `0600` in a `0700` directory.
 - If you ran `omacortex browser install`: one small file per browser,
@@ -72,6 +76,33 @@ a model server, and only to one on this machine unless you set
 `model.allow_remote = true`. The browser extension has no network
 permission at all: it hands pages to omaCortex through a pipe the browser
 opens to a local program, and only the extension ids in that file may use it.
+
+## Encryption at rest
+
+Off by default. `omacortex encrypt` encrypts the database with SQLCipher
+using 32 random bytes kept in your Secret Service keyring; `omacortex
+decrypt` reverses it. The file itself says whether it is encrypted, and an
+encrypted file is never opened, or replaced by a new unencrypted one, when
+its key cannot be read. The key is handed to the keyring on the standard
+input of `secret-tool`, never on a command line, and is never printed or
+logged.
+
+What it does and does not do:
+
+- It protects the database on a stolen, lost or discarded disk, a copied
+  file, and backups.
+- It does **not** protect against malware or any other program running as
+  you while your session is unlocked: any process in your session can read
+  the unlocked keyring, exactly as omaCortex does. (Microsoft Recall, for
+  comparison, needed a TPM, a secure enclave and Windows Hello to cover
+  that case.)
+- Plaintext from before `encrypt` may survive in free disk blocks or in SSD
+  remapping. Full-disk encryption is still the stronger first step.
+- Forgetting or losing the keyring entry makes the database unreadable, for
+  you as well. There is no recovery without the key.
+
+Neither encryption nor the `0600` file mode makes the database "secure";
+each narrows who can read it.
 
 ## Deleting
 
@@ -97,7 +128,9 @@ opens to a local program, and only the extension ids in that file may use it.
 - SQLite `secure_delete` overwrites deleted rows; `forget --all` also
   vacuums the database file.
 - Removing the plugin keeps your history. Delete it with
-  `rm -rf ~/.local/share/omacortex ~/.local/state/omacortex`.
+  `rm -rf ~/.local/share/omacortex ~/.local/state/omacortex`. If you
+  encrypted it, also remove the key with
+  `secret-tool clear application omacortex item database-key`.
 
 ## Agents
 

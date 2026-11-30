@@ -7,7 +7,7 @@
 //! reports from the shell plugin.
 
 use crate::collectors::{self, files::FilesCollector, hyprland, media};
-use crate::config::Config;
+use crate::config::{Config, Paths};
 use crate::privacy::Privacy;
 use crate::recorder::Recorder;
 use crate::state::State;
@@ -37,17 +37,36 @@ pub enum LockError {
     Io(std::io::Error),
 }
 
-pub fn acquire_lock(cfg: &Config) -> Result<File, LockError> {
+pub fn acquire_lock(paths: &Paths) -> Result<File, LockError> {
     let f = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(cfg.paths.lock_file())
+        .open(paths.lock_file())
         .map_err(LockError::Io)?;
     match f.try_lock() {
         Ok(()) => Ok(f),
         Err(std::fs::TryLockError::WouldBlock) => Err(LockError::AlreadyRunning),
         Err(std::fs::TryLockError::Error(e)) => Err(LockError::Io(e)),
+    }
+}
+
+/// Whether a recorder holds the lock right now.
+pub fn is_running(paths: &Paths) -> bool {
+    let Ok(f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(paths.lock_file())
+    else {
+        return false;
+    };
+    match f.try_lock() {
+        Ok(()) => {
+            let _ = f.unlock();
+            false
+        }
+        Err(_) => true,
     }
 }
 
@@ -264,7 +283,7 @@ impl<R: std::io::Read> TakeLine for BufReader<R> {
 }
 
 pub fn run(cfg: Config, if_not_running: bool) -> i32 {
-    let lock = match acquire_lock(&cfg) {
+    let lock = match acquire_lock(&cfg.paths) {
         Ok(f) => f,
         Err(LockError::AlreadyRunning) => {
             if if_not_running {
@@ -367,7 +386,11 @@ mod tests {
     #[test]
     fn single_instance_lock() {
         let cfg = Config::with_settings(temp_paths("lock"), Settings::default());
-        let _held = acquire_lock(&cfg).ok().unwrap();
-        assert!(matches!(acquire_lock(&cfg), Err(LockError::AlreadyRunning)));
+        let _held = acquire_lock(&cfg.paths).ok().unwrap();
+        assert!(matches!(
+            acquire_lock(&cfg.paths),
+            Err(LockError::AlreadyRunning)
+        ));
+        assert!(is_running(&cfg.paths));
     }
 }
