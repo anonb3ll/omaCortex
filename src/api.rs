@@ -704,6 +704,142 @@ mod tests {
         format!("http://127.0.0.1:{port}/v1")
     }
 
+    /// A small library for the recall tests: pages, media, a file and a note.
+    pub fn recall_fixture(tag: &str) -> (Cortex, TestClock) {
+        let c = TestClock::new();
+        let cortex = Cortex::open(
+            Config::with_settings(temp_paths(tag), Settings::default()),
+            c.clock(),
+        )
+        .unwrap();
+        let s = &cortex.store;
+        let t0 = c.now() - 4.0 * 3600.0;
+        let page = |title: &str, url: &str, author: &str, at: f64, seconds: f64| {
+            s.upsert_page(&crate::store::PageVisit {
+                source: "browser:test",
+                host: "example.com",
+                title,
+                url,
+                site: "Example",
+                author,
+                content: "article",
+                at,
+                seconds,
+            })
+            .unwrap();
+        };
+        page(
+            "Interest rates explained",
+            "https://example.com/rates",
+            "Ann Author",
+            t0,
+            300.0,
+        );
+        page(
+            "Interest rates explained",
+            "https://example.com/rates",
+            "Ann Author",
+            t0 + 3600.0,
+            120.0,
+        );
+        page(
+            "Understanding ownership in Rust",
+            "https://example.com/own",
+            "",
+            t0 + 600.0,
+            900.0,
+        );
+        page(
+            "Sourdough for beginners",
+            "https://example.com/bread",
+            "Baker",
+            t0 + 1200.0,
+            200.0,
+        );
+        s.add_event(
+            "media",
+            "mpris",
+            "spotify",
+            "Rates of change",
+            "Band · https://m.example/t",
+            Some(t0 + 50.0),
+        )
+        .unwrap();
+        s.add_event(
+            "file",
+            "f",
+            "Text Editor",
+            "rates.ods",
+            "/home/u/rates.ods",
+            Some(t0 + 70.0),
+        )
+        .unwrap();
+        s.add_event(
+            "note",
+            "cli",
+            "",
+            "left off at the auth refactor",
+            "",
+            Some(t0 + 90.0),
+        )
+        .unwrap();
+        let w = s
+            .open_span("focus", "h", "kitty", "nvim rates.rs", "", Some(t0 + 100.0))
+            .unwrap();
+        s.close_span(w, Some(t0 + 400.0), 0.0).unwrap();
+        (cortex, c)
+    }
+
+    /// The recall JSON without its local-time fields, which depend on the
+    /// machine's time zone.
+    pub fn without_times(mut v: Value) -> String {
+        fn strip(v: &mut Value) {
+            match v {
+                Value::Object(m) => {
+                    for k in ["since", "until", "first_seen", "last_seen"] {
+                        m.remove(k);
+                    }
+                    m.values_mut().for_each(strip);
+                }
+                Value::Array(a) => a.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        strip(&mut v);
+        v.to_string()
+    }
+
+    pub const RECALL_QUESTIONS: [&str; 7] = [
+        "interest rates",
+        "nterest xplain",
+        "rates spotify",
+        "the last article I read",
+        "video about rates",
+        "the video about borrow checking",
+        "baking bread",
+    ];
+
+    /// What `recall` returned before meaning recall existed, for the
+    /// fixture above. Without a model the output must stay exactly this.
+    const RECALL_GOLDEN: [&str; 7] = [
+        r#"{"items":[{"app":"example.com","content":"article","creator":"Ann Author","kind":"page","last_id":2,"location":"https://example.com/rates","seconds":420.0,"site":"Example","times":2,"title":"Interest rates explained"}],"kinds":["page","media","file","note","focus"],"match":"all-words","terms":"interest rates","widened":false}"#,
+        r#"{"items":[{"app":"example.com","content":"article","creator":"Ann Author","kind":"page","last_id":2,"location":"https://example.com/rates","seconds":420.0,"site":"Example","times":2,"title":"Interest rates explained"}],"kinds":["page","media","file","note","focus"],"match":"substring","terms":"nterest xplain","widened":false}"#,
+        r#"{"items":[{"app":"spotify","content":"","creator":"Band","kind":"media","last_id":5,"location":"https://m.example/t","seconds":0.0,"site":"","times":1,"title":"Rates of change"}],"kinds":["page","media","file","note","focus"],"match":"all-words","terms":"rates spotify","widened":false}"#,
+        r#"{"items":[{"app":"example.com","content":"article","creator":"Ann Author","kind":"page","last_id":2,"location":"https://example.com/rates","seconds":420.0,"site":"Example","times":2,"title":"Interest rates explained"},{"app":"example.com","content":"article","creator":"Baker","kind":"page","last_id":4,"location":"https://example.com/bread","seconds":200.0,"site":"Example","times":1,"title":"Sourdough for beginners"},{"app":"example.com","content":"article","creator":"","kind":"page","last_id":3,"location":"https://example.com/own","seconds":900.0,"site":"Example","times":1,"title":"Understanding ownership in Rust"}],"kinds":["page"],"match":"","terms":"","widened":false}"#,
+        r#"{"items":[{"app":"example.com","content":"article","creator":"Ann Author","kind":"page","last_id":2,"location":"https://example.com/rates","seconds":420.0,"site":"Example","times":2,"title":"Interest rates explained"},{"app":"spotify","content":"","creator":"Band","kind":"media","last_id":5,"location":"https://m.example/t","seconds":0.0,"site":"","times":1,"title":"Rates of change"}],"kinds":["media","page"],"match":"all-words","terms":"rates","widened":false}"#,
+        r#"{"items":[],"kinds":["media","page"],"match":"","terms":"borrow checking","widened":false}"#,
+        r#"{"items":[{"app":"example.com","content":"article","creator":"Baker","kind":"page","last_id":4,"location":"https://example.com/bread","seconds":200.0,"site":"Example","times":1,"title":"Sourdough for beginners"}],"kinds":["page","media","file","note","focus"],"match":"any-word","terms":"baking bread","widened":false}"#,
+    ];
+
+    #[test]
+    fn recall_output_is_unchanged_without_a_model() {
+        let (cortex, _c) = recall_fixture("golden");
+        for (q, want) in RECALL_QUESTIONS.iter().zip(RECALL_GOLDEN) {
+            let got = without_times(cortex.recall(q, 20).unwrap());
+            assert_eq!(got, want, "{q}");
+        }
+    }
+
     #[test]
     fn questions_split_into_terms_kinds_and_time() {
         let now = 1_800_000_000.0;
