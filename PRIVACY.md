@@ -11,6 +11,7 @@
 | Away/back, pause/resume | A marker with a time and no content | The shell's idle monitor, your own actions |
 | Notes | The text you (or an agent you connected) wrote | `omacortex note`, MCP `omacortex_add_note` |
 | Summaries | The text your local model wrote about a day | `omacortex summarize` |
+| Meaning vectors (only if you install the model) | 256 numbers per thing watched, listened to, read, opened or noted, computed from its stored title and artist, channel or author | The meaning-recall model, run in omacortex on this computer |
 
 ## Never recorded
 
@@ -65,6 +66,11 @@ because it does not trust what a browser extension sends.
   in your desktop's Secret Service keyring.
 - `~/.local/state/omacortex/`: consent, pause state, the daemon lock and a
   control socket, all `0600` in a `0700` directory.
+- If you installed meaning recall: `~/.local/share/omacortex/model/`, the
+  model's two files (`model.safetensors`, `tokenizer.json`, about 30 MB),
+  mode `0600` in a `0700` directory. They hold the public model and nothing
+  of yours. The vectors computed from your titles are in `cortex.db`, in the
+  `meaning_vectors` table, next to the rows they come from.
 - If you ran `omacortex browser install`: one small file per browser,
   `NativeMessagingHosts/io.github.anonb3ll.omacortex.json` in that
   browser's config directory, or for Firefox
@@ -75,7 +81,11 @@ because it does not trust what a browser extension sends.
 
 Nothing is synced, uploaded or sent anywhere. The only network traffic is to
 a model server, and only to one on this machine unless you set
-`model.allow_remote = true`. The browser extension has no network
+`model.allow_remote = true`. omacortex never downloads the meaning-recall
+model: `install.sh --meaning` or your own `curl` fetches it from Hugging Face
+at a pinned revision, and `omacortex meaning install` refuses any file whose
+sha256 differs from the sums compiled into it. Embedding runs inside
+omacortex; titles are never sent to the model's publisher or anyone else. The browser extension has no network
 permission at all: it hands pages to omaCortex through a pipe the browser
 opens to a local program, and only the extension ids in that file may use it.
 
@@ -127,6 +137,12 @@ each narrows who can read it.
   month?" still has an answer. Set either to a smaller number, or to 0 to
   keep that tier until you delete it. Versions before 0.3 deleted
   everything after `retention_days`.
+- Meaning vectors are derived from stored titles, so they go with their
+  row: every `forget` form, both retention tiers, and a title that changes
+  delete the row's vector in the same statement (a database trigger). A
+  vector is only ever written for a row that still exists with the text it
+  was computed from. `omacortex meaning remove` deletes the model and every
+  vector, then vacuums.
 - SQLite `secure_delete` overwrites deleted rows; `forget --all` also
   vacuums the database file.
 - Removing the plugin keeps your history. Delete it with

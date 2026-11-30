@@ -17,7 +17,7 @@ use crate::timeutil::Clock;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -72,7 +72,26 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- Meaning recall: one vector per library row, derived from its stored
+-- title and creator. It dies with its row, and is dropped when the row's
+-- text changes so the indexer embeds the new text.
+CREATE TABLE IF NOT EXISTS meaning_vectors (
+  id INTEGER PRIMARY KEY,
+  vec BLOB NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS activity_meaning_ad AFTER DELETE ON activity BEGIN
+  DELETE FROM meaning_vectors WHERE id = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS activity_meaning_au AFTER UPDATE OF kind, title, detail ON activity
+WHEN old.kind IS NOT new.kind OR old.title IS NOT new.title OR old.detail IS NOT new.detail BEGIN
+  DELETE FROM meaning_vectors WHERE id = old.id;
+END;
 "#;
+
+/// The meta key naming the model the stored vectors came from. Vectors are
+/// written only while it names the model doing the writing.
+pub const MEANING_MODEL_KEY: &str = "meaning_model";
 
 const COLUMNS: &str = "a.id, a.kind, a.source, a.app, a.title, a.detail, a.started_at, a.ended_at";
 
@@ -111,6 +130,9 @@ pub struct Item {
     pub times: i64,
     /// Row id of the latest sighting, for `omacortex around --id`.
     pub last_id: i64,
+    /// "meaning" when only meaning recall found it; absent otherwise.
+    #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
+    pub matched: Option<&'static str>,
 }
 
 /// A page visit as the browser reported it, already cleaned by the privacy guard.
@@ -210,6 +232,47 @@ fn split_detail(kind: &str, detail: &str) -> (String, String) {
     }
     (creator.join(" · "), location)
 }
+
+/// The text meaning recall embeds for a row: its title, plus its creator
+/// (artist, channel or author) when it has one. Only stored, already
+/// scrubbed columns are used.
+pub fn meaning_text(kind: &str, title: &str, detail: &str, meta: &str) -> String {
+    let creator = if kind == "page" {
+        serde_json::from_str::<serde_json::Value>(meta).unwrap_or_default()["author"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    } else {
+        split_detail(kind, detail).0
+    };
+    if creator.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} {creator}")
+    }
+}
+
+/// A library row still waiting for its vector.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unembedded {
+    pub id: i64,
+    pub title: String,
+    pub detail: String,
+    pub text: String,
+}
+
+/// How far meaning recall has got.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct MeaningCounts {
+    /// Library rows with a vector.
+    pub indexed: i64,
+    /// Library rows in all.
+    pub library: i64,
+    /// Every stored vector, including any left by a removed model.
+    pub vectors: i64,
+}
+
+const MEANING_KINDS: &str = "('media','page','file','note')";
 
 fn valid_kinds(kinds: &[String]) -> Vec<String> {
     kinds
@@ -627,60 +690,64 @@ impl Store {
         Ok(rows.into_iter().next())
     }
 
+    /// Items in the window of `q`, optionally narrowed by one more clause.
+    fn items_where(&self, q: &Query, extra: Option<(String, Vec<SqlValue>)>) -> Res<Vec<Item>> {
+        let now = self.now();
+        let (mut clauses, mut filter_args) = self.filters(q);
+        let mut args: Vec<SqlValue> = vec![now.into()];
+        if let Some((clause, a)) = extra {
+            clauses.push(clause);
+            filter_args.extend(a);
+        }
+        args.extend(filter_args);
+        args.push((q.limit.max(1) as i64).into());
+        let sql = format!(
+            "SELECT g.kind, g.app, g.title, b.detail, b.meta, g.first, g.last, g.secs, g.n, g.last_id
+             FROM (SELECT a.kind AS kind, a.app AS app, a.title AS title, MIN(a.started_at) AS first,
+                          MAX(a.started_at) AS last, SUM(COALESCE(a.ended_at, ?) - a.started_at) AS secs,
+                          COUNT(*) AS n, MAX(a.id) AS last_id
+                   FROM activity a WHERE {} GROUP BY a.kind, a.app, a.title) g
+             JOIN activity b ON b.id = g.last_id
+             ORDER BY g.last DESC, g.last_id DESC LIMIT ?",
+            clauses.join(" AND ")
+        );
+        let db = self.db();
+        let mut stmt = db.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args), |r| {
+            let kind: String = r.get(0)?;
+            let detail: String = r.get(3)?;
+            let meta: String = r.get(4)?;
+            let meta: serde_json::Value = serde_json::from_str(&meta).unwrap_or_default();
+            let text = |key: &str| meta[key].as_str().unwrap_or("").to_string();
+            let (creator, location) = if kind == "page" {
+                (text("author"), text("url"))
+            } else {
+                split_detail(&kind, &detail)
+            };
+            Ok(Item {
+                site: text("site"),
+                content: text("content"),
+                creator,
+                location,
+                app: r.get(1)?,
+                title: r.get(2)?,
+                first_seen: r.get(5)?,
+                last_seen: r.get(6)?,
+                seconds: round1(r.get::<_, f64>(7)?.max(0.0)),
+                times: r.get(8)?,
+                last_id: r.get(9)?,
+                matched: None,
+                kind,
+            })
+        })?;
+        rows.collect()
+    }
+
     /// Distinct things in a window, each with all its sightings folded
     /// together, most recently seen first. With `text`, only those that match;
     /// the second value says how exact the match was ("" without text).
     pub fn items(&self, text: &str, q: &Query) -> Res<(Vec<Item>, &'static str)> {
-        let now = self.now();
-        let run = |extra: Option<(String, Vec<SqlValue>)>| -> Res<Vec<Item>> {
-            let (mut clauses, mut filter_args) = self.filters(q);
-            let mut args: Vec<SqlValue> = vec![now.into()];
-            if let Some((clause, a)) = extra {
-                clauses.push(clause);
-                filter_args.extend(a);
-            }
-            args.extend(filter_args);
-            args.push((q.limit.max(1) as i64).into());
-            let sql = format!(
-                "SELECT g.kind, g.app, g.title, b.detail, b.meta, g.first, g.last, g.secs, g.n, g.last_id
-                 FROM (SELECT a.kind AS kind, a.app AS app, a.title AS title, MIN(a.started_at) AS first,
-                              MAX(a.started_at) AS last, SUM(COALESCE(a.ended_at, ?) - a.started_at) AS secs,
-                              COUNT(*) AS n, MAX(a.id) AS last_id
-                       FROM activity a WHERE {} GROUP BY a.kind, a.app, a.title) g
-                 JOIN activity b ON b.id = g.last_id
-                 ORDER BY g.last DESC, g.last_id DESC LIMIT ?",
-                clauses.join(" AND ")
-            );
-            let db = self.db();
-            let mut stmt = db.prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(args), |r| {
-                let kind: String = r.get(0)?;
-                let detail: String = r.get(3)?;
-                let meta: String = r.get(4)?;
-                let meta: serde_json::Value = serde_json::from_str(&meta).unwrap_or_default();
-                let text = |key: &str| meta[key].as_str().unwrap_or("").to_string();
-                let (creator, location) = if kind == "page" {
-                    (text("author"), text("url"))
-                } else {
-                    split_detail(&kind, &detail)
-                };
-                Ok(Item {
-                    site: text("site"),
-                    content: text("content"),
-                    creator,
-                    location,
-                    app: r.get(1)?,
-                    title: r.get(2)?,
-                    first_seen: r.get(5)?,
-                    last_seen: r.get(6)?,
-                    seconds: round1(r.get::<_, f64>(7)?.max(0.0)),
-                    times: r.get(8)?,
-                    last_id: r.get(9)?,
-                    kind,
-                })
-            })?;
-            rows.collect()
-        };
+        let run = |extra| self.items_where(q, extra);
         if text.trim().is_empty() {
             return Ok((run(None)?, ""));
         }
@@ -804,6 +871,204 @@ impl Store {
             &format!("SELECT {COLUMNS} FROM activity a ORDER BY a.started_at"),
             Vec::new(),
         )
+    }
+
+    // -- meaning recall ------------------------------------------------------
+
+    /// Library rows without a vector yet, newest first, so fresh rows are
+    /// indexed before a backfill of old ones finishes.
+    pub fn unembedded(&self, limit: usize) -> Res<Vec<Unembedded>> {
+        let db = self.db();
+        let mut stmt = db.prepare(&format!(
+            "SELECT a.id, a.kind, a.title, a.detail, a.meta FROM activity a
+             WHERE a.kind IN {MEANING_KINDS}
+               AND NOT EXISTS (SELECT 1 FROM meaning_vectors m WHERE m.id = a.id)
+             ORDER BY a.id DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map([limit.max(1) as i64], |r| {
+            let (kind, title, detail, meta): (String, String, String, String) =
+                (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+            Ok(Unembedded {
+                id: r.get(0)?,
+                text: meaning_text(&kind, &title, &detail, &meta),
+                title,
+                detail,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Store vectors for rows embedded by `model`. A vector is written only
+    /// while `model` is the installed model, and only if its row still
+    /// exists with the text that was embedded: a row deleted or retitled
+    /// while it was being embedded gets no stale vector.
+    pub fn put_vectors(&self, model: &str, rows: &[(Unembedded, Vec<u8>)]) -> Res<usize> {
+        let mut db = self.db();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [MEANING_MODEL_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current.as_deref() != Some(model) {
+            return Ok(0);
+        }
+        let mut n = 0;
+        for (row, vec) in rows {
+            n += tx.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO meaning_vectors(id, vec) SELECT ?1, ?2
+                     WHERE EXISTS (SELECT 1 FROM activity WHERE id = ?1 AND title = ?3
+                                   AND detail = ?4 AND kind IN {MEANING_KINDS})"
+                ),
+                params![row.id, vec, row.title, row.detail],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// The model the stored vectors belong to, if one is installed.
+    pub fn meaning_model(&self) -> Option<String> {
+        self.get_meta(MEANING_MODEL_KEY)
+    }
+
+    /// Mark `model` as the installed model. Vectors from any other model are
+    /// deleted first, since their scores would not compare.
+    pub fn use_meaning_model(&self, model: &str) -> Res<usize> {
+        let mut db = self.db();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [MEANING_MODEL_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let cleared = if current.as_deref() == Some(model) {
+            0
+        } else {
+            tx.execute("DELETE FROM meaning_vectors", [])?
+        };
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![MEANING_MODEL_KEY, model],
+        )?;
+        tx.commit()?;
+        Ok(cleared)
+    }
+
+    /// Delete every vector and the model marker, then compact the file.
+    pub fn clear_meaning(&self) -> Res<usize> {
+        let mut db = self.db();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute("DELETE FROM meaning_vectors", [])?;
+        tx.execute("DELETE FROM meta WHERE key = ?1", [MEANING_MODEL_KEY])?;
+        tx.commit()?;
+        db.execute_batch("VACUUM;")?;
+        Ok(n)
+    }
+
+    pub fn has_vectors(&self) -> Res<bool> {
+        self.db()
+            .query_row("SELECT EXISTS (SELECT 1 FROM meaning_vectors)", [], |r| {
+                r.get(0)
+            })
+    }
+
+    pub fn meaning_counts(&self) -> Res<MeaningCounts> {
+        let db = self.db();
+        let (indexed, library) = db.query_row(
+            &format!(
+                "SELECT COUNT(m.id), COUNT(*) FROM activity a
+                 LEFT JOIN meaning_vectors m ON m.id = a.id WHERE a.kind IN {MEANING_KINDS}"
+            ),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let vectors = db.query_row("SELECT COUNT(*) FROM meaning_vectors", [], |r| r.get(0))?;
+        Ok(MeaningCounts {
+            indexed,
+            library,
+            vectors,
+        })
+    }
+
+    /// Items whose vector is at least `floor` similar to the unit vector
+    /// `query`, most similar first, within the time window and kinds of `q`.
+    /// An item scores as its best sighting.
+    pub fn meaning_items(&self, query: &[f32], q: &Query, floor: f32) -> Res<Vec<Item>> {
+        // Score every vector in one pass over the small vectors table, then
+        // look up only the rows that clear the floor, under the window and
+        // kinds of `q`. Joining every vector to its row first costs more
+        // than the scoring itself.
+        let probe = crate::meaning::Probe::new(query);
+        let mut passed: Vec<(i64, f32)> = Vec::new();
+        let mut best: HashMap<(String, String, String), f32> = HashMap::new();
+        {
+            let db = self.db();
+            let mut stmt = db.prepare_cached("SELECT id, vec FROM meaning_vectors")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let score = probe.score(r.get_ref(1)?.as_blob()?);
+                if score >= floor {
+                    passed.push((r.get(0)?, score));
+                }
+            }
+            for chunk in passed.chunks(500) {
+                let (mut clauses, mut args) = self.filters(q);
+                clauses.push(format!("a.id IN ({})", vec!["?"; chunk.len()].join(",")));
+                args.extend(chunk.iter().map(|(id, _)| SqlValue::from(*id)));
+                let score: HashMap<i64, f32> = chunk.iter().copied().collect();
+                let mut stmt = db.prepare(&format!(
+                    "SELECT a.id, a.kind, a.app, a.title FROM activity a WHERE {}",
+                    clauses.join(" AND ")
+                ))?;
+                let mut rows = stmt.query(params_from_iter(args))?;
+                while let Some(r) = rows.next()? {
+                    let s = score[&r.get::<_, i64>(0)?];
+                    let slot = best.entry((r.get(1)?, r.get(2)?, r.get(3)?)).or_insert(s);
+                    *slot = slot.max(s);
+                }
+            }
+        }
+        let mut ranked: Vec<_> = best.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(q.limit.max(1));
+        if ranked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clause = format!(
+            "(a.kind, a.app, a.title) IN (VALUES {})",
+            vec!["(?, ?, ?)"; ranked.len()].join(", ")
+        );
+        let args = ranked
+            .iter()
+            .flat_map(|((k, a, t), _)| [k.clone(), a.clone(), t.clone()])
+            .map(SqlValue::from)
+            .collect();
+        let narrowed = Query {
+            start: q.start,
+            end: q.end,
+            kinds: q.kinds,
+            min_seconds: q.min_seconds,
+            limit: ranked.len(),
+            newest_first: q.newest_first,
+        };
+        let mut items = self.items_where(&narrowed, Some((clause, args)))?;
+        let rank: HashMap<(&str, &str, &str), usize> = ranked
+            .iter()
+            .enumerate()
+            .map(|(n, ((k, a, t), _))| ((k.as_str(), a.as_str(), t.as_str()), n))
+            .collect();
+        items.sort_by_key(|i| {
+            rank.get(&(i.kind.as_str(), i.app.as_str(), i.title.as_str()))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        Ok(items)
     }
 }
 
@@ -1184,5 +1449,259 @@ pub mod tests {
             .unwrap();
         assert_eq!(s.forget(None, None, Some("signal"), false).unwrap(), 1);
         assert_eq!(s.timeline(&all()).unwrap()[0].app, "kitty");
+    }
+
+    // -- meaning recall ------------------------------------------------------
+
+    /// Give every library row without one a vector, as the indexer would.
+    fn embed_all(s: &Store) -> usize {
+        s.use_meaning_model("test-model").unwrap();
+        let rows = s.unembedded(10_000).unwrap();
+        let rows: Vec<_> = rows.into_iter().map(|r| (r, vec![1u8, 2, 3])).collect();
+        s.put_vectors("test-model", &rows).unwrap()
+    }
+
+    fn vectors(s: &Store) -> i64 {
+        s.meaning_counts().unwrap().vectors
+    }
+
+    /// A focus span, a track, a page, a file and a note at `at`.
+    fn library_at(s: &Store, at: f64, app: &str) {
+        let f = s
+            .open_span("focus", "h", app, "nvim", "", Some(at))
+            .unwrap();
+        s.close_span(f, Some(at + 60.0), 0.0).unwrap();
+        s.add_event("media", "mpris", app, "A song", "Band", Some(at))
+            .unwrap();
+        s.add_event("file", "f", app, "a.txt", "/tmp/a.txt", Some(at))
+            .unwrap();
+        s.add_event("note", "cli", app, "a note", "", Some(at))
+            .unwrap();
+        s.upsert_page(&PageVisit {
+            host: app,
+            ..visit("A page", "https://example.com/a", at, 60.0)
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn only_library_rows_get_vectors_and_their_text_is_title_and_creator() {
+        let c = TestClock::new();
+        let s = Store::memory(c.clock()).unwrap();
+        library_at(&s, c.now() - 100.0, "app");
+        let mut texts: Vec<String> = s
+            .unembedded(100)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.text)
+            .collect();
+        texts.sort();
+        assert_eq!(
+            texts,
+            ["A page Ann Author", "A song Band", "a note", "a.txt"]
+        );
+        assert_eq!(embed_all(&s), 4);
+        assert!(s.unembedded(100).unwrap().is_empty());
+        let counts = s.meaning_counts().unwrap();
+        assert_eq!((counts.indexed, counts.library, counts.vectors), (4, 4, 4));
+        assert_eq!(
+            meaning_text("media", "Live", "Band · https://m.example/t", "{}"),
+            "Live Band"
+        );
+    }
+
+    #[test]
+    fn vectors_die_with_their_rows_on_every_forget() {
+        let c = TestClock::new();
+        let s = Store::memory(c.clock()).unwrap();
+        // Each set is recorded at its own time, so pages are last seen then.
+        let old = c.now();
+        library_at(&s, old, "old");
+        c.tick(4200.0);
+        library_at(&s, c.now(), "signal");
+        c.tick(3000.0);
+        library_at(&s, c.now(), "new");
+        c.tick(60.0);
+        let t0 = c.now();
+        assert_eq!(embed_all(&s), 12);
+
+        // forget --last 15m
+        s.forget(Some(t0 - 900.0), None, None, false).unwrap();
+        assert_eq!(vectors(&s), 8);
+        // forget --since/--until
+        s.forget(Some(old - 100.0), Some(old + 100.0), None, false)
+            .unwrap();
+        assert_eq!(vectors(&s), 4);
+        // forget --app (its focus span too, which had no vector)
+        assert_eq!(s.forget(None, None, Some("SIGNAL"), false).unwrap(), 5);
+        assert_eq!(vectors(&s), 0);
+        assert!(s.export().unwrap().iter().all(|r| r.kind == "focus"));
+
+        // A page visit must start after the last forget to be stored.
+        c.tick(60.0);
+        library_at(&s, c.now(), "again");
+        assert_eq!(embed_all(&s), 4);
+        // forget --all, which also vacuums
+        s.forget(None, None, None, true).unwrap();
+        assert_eq!(vectors(&s), 0);
+        assert!(s.export().unwrap().is_empty());
+    }
+
+    #[test]
+    fn vectors_die_with_their_rows_on_retention_and_remove() {
+        let c = TestClock::new();
+        let s = Store::memory(c.clock()).unwrap();
+        let t0 = c.now();
+        library_at(&s, t0 - 40.0 * 86400.0, "old");
+        library_at(&s, t0 - 400.0 * 86400.0, "ancient");
+        library_at(&s, t0 - 60.0, "new");
+        assert_eq!(embed_all(&s), 12);
+        // The history tier takes focus only, which has no vectors.
+        let n = s
+            .purge(Some(t0 - 30.0 * 86400.0), None, "2020-01-01")
+            .unwrap();
+        assert_eq!((n, vectors(&s)), (2, 12));
+        // The library tier takes the year-old rows and their vectors.
+        s.purge(None, Some(t0 - 365.0 * 86400.0), "").unwrap();
+        assert_eq!(vectors(&s), 8);
+        s.purge(Some(t0 - 86400.0), Some(t0 - 30.0 * 86400.0), "")
+            .unwrap();
+        assert_eq!(vectors(&s), 4);
+
+        // meaning remove: every vector and the model marker go.
+        assert_eq!(s.clear_meaning().unwrap(), 4);
+        assert_eq!(vectors(&s), 0);
+        assert_eq!(s.meaning_model(), None);
+        // Without the marker, a late write from a running indexer is refused.
+        let rows: Vec<_> = s
+            .unembedded(10)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r, vec![1u8]))
+            .collect();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(s.put_vectors("test-model", &rows).unwrap(), 0);
+        assert_eq!(vectors(&s), 0);
+    }
+
+    #[test]
+    fn a_changed_or_deleted_row_gets_no_stale_vector() {
+        let c = TestClock::new();
+        let s = Store::memory(c.clock()).unwrap();
+        let url = "https://example.com/p";
+        let at = c.now() - 100.0;
+        s.use_meaning_model("m").unwrap();
+        s.upsert_page(&visit("Draft title", url, at, 30.0)).unwrap();
+        let note = s
+            .add_event("note", "cli", "", "gone soon", "", None)
+            .unwrap();
+        let pending = s.unembedded(10).unwrap();
+        // While those were being embedded: the page is retitled, the note deleted.
+        s.upsert_page(&visit("Final title", url, at, 60.0)).unwrap();
+        s.db()
+            .execute("DELETE FROM activity WHERE id = ?1", [note])
+            .unwrap();
+        let rows: Vec<_> = pending.into_iter().map(|r| (r, vec![1u8])).collect();
+        assert_eq!(s.put_vectors("m", &rows).unwrap(), 0);
+        // The retitled page is embedded again with its new text.
+        let again = s.unembedded(10).unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].text, "Final title Ann Author");
+        let rows: Vec<_> = again.into_iter().map(|r| (r, vec![1u8])).collect();
+        assert_eq!(s.put_vectors("m", &rows).unwrap(), 1);
+        // A later report of the same visit keeps its vector; a new title drops it.
+        s.upsert_page(&visit("Final title", url, at, 90.0)).unwrap();
+        assert_eq!(vectors(&s), 1);
+        s.upsert_page(&visit("Retitled", url, at, 120.0)).unwrap();
+        assert_eq!(vectors(&s), 0);
+        // A vector from another model is not written, and switching models
+        // drops the old ones.
+        let rows: Vec<_> = s
+            .unembedded(10)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r, vec![1u8]))
+            .collect();
+        assert_eq!(s.put_vectors("other", &rows).unwrap(), 0);
+        assert_eq!(s.put_vectors("m", &rows).unwrap(), 1);
+        assert_eq!(s.use_meaning_model("m").unwrap(), 0);
+        assert_eq!(s.use_meaning_model("other").unwrap(), 1);
+    }
+
+    #[test]
+    fn database_keeps_the_trigger_for_other_writers() {
+        // The cascade is a trigger, not a foreign key, so it holds for any
+        // connection, whatever its foreign_keys pragma says.
+        let s = Store::memory(TestClock::new().clock()).unwrap();
+        s.db().pragma_update(None, "foreign_keys", "OFF").unwrap();
+        s.add_event("note", "cli", "", "n", "", None).unwrap();
+        assert_eq!(embed_all(&s), 1);
+        s.db().execute("DELETE FROM activity", []).unwrap();
+        assert_eq!(vectors(&s), 0);
+    }
+
+    /// Brute-force cosine over 100,000 stored 256-dimension vectors, the
+    /// size of potion-base-8M. Run in release:
+    ///
+    ///     cargo test --release -- --ignored meaning_scan --nocapture
+    #[test]
+    #[ignore = "a timing check; run in release"]
+    fn meaning_scan_over_100k_vectors() {
+        let dir = std::env::temp_dir().join(format!("oc-scan-{}", std::process::id()));
+        let c = TestClock::new();
+        let s = Store::open(&dir.join("cortex.db"), c.clock()).unwrap();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut unit = || {
+            let v: Vec<f32> = (0..256)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+                })
+                .collect();
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            v.into_iter().map(|x| x / n).collect::<Vec<f32>>()
+        };
+        {
+            let mut db = s.db();
+            let tx = db.transaction().unwrap();
+            for i in 0..100_000i64 {
+                let kind = ["media", "page", "file", "note"][i as usize % 4];
+                tx.execute(
+                    "INSERT INTO activity(kind, source, app, title, started_at, ended_at) VALUES (?1, 't', 'app', ?2, ?3, ?3)",
+                    params![kind, format!("title {i}"), c.now() - i as f64 * 60.0],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO meaning_vectors(id, vec) VALUES (?1, ?2)",
+                    params![tx.last_insert_rowid(), crate::meaning::quantize(&unit())],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let q = unit();
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            s.meaning_items(&q, &all(), crate::meaning::FLOOR).unwrap();
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        let t = std::time::Instant::now();
+        let some = s.meaning_items(&q, &all(), 0.1).unwrap();
+        let wide = t.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "100k vectors: median {:.1} ms, worst {:.1} ms; with a low floor ({} items) {wide:.1} ms",
+            times[2],
+            times[4],
+            some.len()
+        );
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+        if !cfg!(debug_assertions) {
+            assert!(times[2] < 50.0, "median {:.1} ms", times[2]);
+        }
     }
 }
