@@ -13,12 +13,12 @@
 //! keeps the wall-clock time of its latest report. Forgetting a time window
 //! matches a page on whichever is later.
 
+use crate::config::Paths;
 use crate::timeutil::Clock;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 use std::sync::Mutex;
 
 pub const KINDS: [&str; 6] = ["focus", "media", "page", "file", "note", "marker"];
@@ -286,35 +286,33 @@ pub struct Store {
     conn: Mutex<Connection>,
     path: Option<String>,
     clock: Clock,
+    encrypted: bool,
 }
 
 type Res<T> = rusqlite::Result<T>;
 
 impl Store {
-    /// Open the database at `path`: a plain file as it is, an encrypted one
+    /// Open the database in `paths`: a plain file as it is, an encrypted one
     /// with its key from the desktop keyring (see `crypt`).
-    pub fn open(path: &Path, clock: Clock) -> crate::api::Res<Self> {
-        Self::open_with(path, clock, &crate::keyring::SecretTool::system())
+    pub fn open(paths: &Paths, clock: Clock) -> crate::api::Res<Self> {
+        Self::open_with(paths, clock, &crate::keyring::SecretTool::system())
     }
 
     pub fn open_with(
-        path: &Path,
+        paths: &Paths,
         clock: Clock,
         keys: &dyn crate::keyring::Keyring,
     ) -> crate::api::Res<Self> {
-        let conn = crate::crypt::connect(path, keys)?;
-        Ok(Self::init(
-            conn,
-            Some(path.to_string_lossy().into_owned()),
-            clock,
-        )?)
+        let db = paths.db();
+        let (conn, encrypted) = crate::crypt::connect(&db, &paths.encryption_marker(), keys)?;
+        let mut s = Self::init(conn, Some(db.to_string_lossy().into_owned()), clock)?;
+        s.encrypted = encrypted;
+        Ok(s)
     }
 
-    /// Whether the file on disk is encrypted. False for an in-memory store.
+    /// Whether this connection is encrypted. False for an in-memory store.
     pub fn encrypted(&self) -> bool {
-        self.path
-            .as_deref()
-            .is_some_and(|p| crate::crypt::is_encrypted(Path::new(p)))
+        self.encrypted
     }
 
     #[cfg(test)]
@@ -333,6 +331,7 @@ impl Store {
             conn: Mutex::new(conn),
             path,
             clock,
+            encrypted: false,
         })
     }
 
@@ -1108,14 +1107,12 @@ pub mod tests {
 
     #[test]
     fn database_file_is_private() {
-        let dir = std::env::temp_dir().join(format!("oc-store-{}", std::process::id()));
-        let db = dir.join("x/cortex.db");
-        Store::open(&db, TestClock::new().clock()).unwrap();
+        let p = crate::recorder::tests::temp_paths("private");
+        Store::open(&p, TestClock::new().clock()).unwrap();
         assert_eq!(
-            std::fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(p.db()).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1647,9 +1644,9 @@ pub mod tests {
     #[test]
     #[ignore = "a timing check; run in release"]
     fn meaning_scan_over_100k_vectors() {
-        let dir = std::env::temp_dir().join(format!("oc-scan-{}", std::process::id()));
+        let p = crate::recorder::tests::temp_paths("scan");
         let c = TestClock::new();
-        let s = Store::open(&dir.join("cortex.db"), c.clock()).unwrap();
+        let s = Store::open(&p, c.clock()).unwrap();
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut unit = || {
             let v: Vec<f32> = (0..256)
@@ -1699,7 +1696,7 @@ pub mod tests {
             some.len()
         );
         drop(s);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(p.data_dir.parent().unwrap()).unwrap();
         if !cfg!(debug_assertions) {
             assert!(times[2] < 50.0, "median {:.1} ms", times[2]);
         }

@@ -89,7 +89,7 @@ impl Daemon {
         clock: Clock,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         cfg.paths.ensure()?;
-        let store = Arc::new(Store::open(&cfg.paths.db(), clock.clone())?);
+        let store = Arc::new(Store::open(&cfg.paths, clock.clone())?);
         let state = State::new(cfg.paths.clone(), clock.clone());
         let recorder = Arc::new(Recorder::new(
             store.clone(),

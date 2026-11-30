@@ -1,10 +1,15 @@
 //! Optional encryption at rest, with SQLCipher.
 //!
-//! The file decides, not the config: a database is encrypted exactly when its
-//! file does not start with SQLite's plain header. Every opener (daemon, CLI,
-//! MCP server, browser host) goes through [`connect`]. A plain file opens as
-//! it always did. An encrypted one needs its key from the keyring first, and
-//! when the key cannot be had, nothing is opened, created or written.
+//! A database is encrypted exactly when its file does not start with SQLite's
+//! plain header. Every opener (daemon, CLI, MCP server, browser host) goes
+//! through [`connect`]. A plain file opens as it always did. An encrypted one
+//! needs its key from the keyring first, and when the key cannot be had,
+//! nothing is opened, created or written.
+//!
+//! The user's choice is also recorded outside the database, by a marker in
+//! the state directory ([`Paths::encryption_marker`]). While it exists, a
+//! missing database is created encrypted and a plain one is refused, so
+//! losing or replacing `cortex.db` never silently brings back plaintext.
 //!
 //! `omacortex encrypt` and `decrypt` copy the database with
 //! `sqlcipher_export` into a temporary file next to it, reopen the copy and
@@ -94,14 +99,38 @@ fn open_encrypted(path: &Path, key: &Key) -> Res<Connection> {
     Ok(conn)
 }
 
+/// How much of a plain database SQLite may read through a memory map: a
+/// meaning-recall scan reads every stored vector, and mapping halves its
+/// time. Never set on an encrypted connection, where the map would hold
+/// ciphertext that the pager decrypts anyway.
+const PLAIN_MMAP: i64 = 256 << 20;
+
+fn wants_encryption(marker: &Path) -> Res<bool> {
+    marker.try_exists().map_err(|e| {
+        format!(
+            "could not check whether encryption is on ({}): {e}. Nothing was opened",
+            marker.display()
+        )
+        .into()
+    })
+}
+
 /// The one way to open the database: plain as before, encrypted with the key
-/// from `keys`, or not at all.
-pub fn connect(path: &Path, keys: &dyn Keyring) -> Res<Connection> {
+/// from `keys`, or not at all. Returns the connection and whether it is
+/// encrypted.
+///
+/// `marker` records outside the database that the user chose encryption.
+/// While it exists, a missing or empty database is created encrypted (or
+/// not at all, when the key cannot be read), and a plain file is refused, so
+/// a lost or replaced database never silently comes back as plaintext.
+pub fn connect(path: &Path, marker: &Path, keys: &dyn Keyring) -> Res<(Connection, bool)> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    match file_kind(path)? {
-        FileKind::Encrypted => {
+    let kind = file_kind(path)?;
+    let wanted = wants_encryption(marker)?;
+    match (kind, wanted) {
+        (FileKind::Encrypted, _) => {
             let key = keys.lookup().map_err(|e| {
                 format!(
                     "{} is encrypted, but its key could not be read: {e}. Nothing was opened or written",
@@ -109,19 +138,83 @@ pub fn connect(path: &Path, keys: &dyn Keyring) -> Res<Connection> {
                 )
             })?;
             private(path);
-            open_encrypted(path, &key)
+            let conn = open_encrypted(path, &key)?;
+            if !wanted {
+                // An encrypted file found with encryption off: a database
+                // brought in from elsewhere. Record the choice it implies.
+                let _ = mark_encrypted(marker);
+            }
+            Ok((conn, true))
         }
-        FileKind::Missing | FileKind::Empty | FileKind::Plain => {
-            // Create the file 0600 before SQLite opens it.
-            let _ = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(path);
-            private(path);
-            Ok(Connection::open(path)?)
+        (FileKind::Missing | FileKind::Empty, true) => {
+            let key = keys.lookup().map_err(|e| {
+                format!(
+                    "encryption is on ({}), but the key could not be read: {e}. \
+                     No new database was created, encrypted or not",
+                    marker.display()
+                )
+            })?;
+            create_private(path);
+            let conn = Connection::open(path)?;
+            apply_key(&conn, &key)?;
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
+            Ok((conn, true))
+        }
+        (FileKind::Plain, true) => Err(format!(
+            "{} is a plain file, but encryption is on ({}). Nothing was opened. \
+             Run `omacortex encrypt` to encrypt it, or `omacortex decrypt` to keep it plain \
+             and turn encryption off",
+            path.display(),
+            marker.display()
+        )
+        .into()),
+        (FileKind::Missing | FileKind::Empty | FileKind::Plain, false) => {
+            create_private(path);
+            let conn = Connection::open(path)?;
+            conn.pragma_update(None, "mmap_size", PLAIN_MMAP)?;
+            Ok((conn, false))
         }
     }
+}
+
+/// Create the file 0600 before SQLite opens it.
+fn create_private(path: &Path) {
+    let _ = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path);
+    private(path);
+}
+
+/// Turn encryption on: a 0600 marker in the state directory, synced.
+fn mark_encrypted(marker: &Path) -> std::io::Result<()> {
+    let f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(marker)?;
+    private(marker);
+    f.sync_all()?;
+    if let Some(dir) = marker.parent() {
+        fsync_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn unmark_encrypted(marker: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(marker) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    if let Some(dir) = marker.parent() {
+        fsync_dir(dir)?;
+    }
+    Ok(())
 }
 
 // -- migration -----------------------------------------------------------------
@@ -410,12 +503,32 @@ fn encrypt_with(paths: &Paths, keys: &dyn Keyring, tamper: Tamper) -> Res<String
     paths.ensure()?;
     let _lock = exclusive(paths)?;
     let db = paths.db();
+    let marker = paths.encryption_marker();
+    let was_on = wants_encryption(&marker)?;
     match file_kind(&db)? {
-        FileKind::Encrypted => return Err(format!("{} is already encrypted", db.display()).into()),
+        FileKind::Encrypted => {
+            if !was_on {
+                mark_encrypted(&marker)?;
+            }
+            return Err(format!("{} is already encrypted", db.display()).into());
+        }
+        FileKind::Missing | FileKind::Empty if was_on => {
+            // Encryption is on and the database is gone: make a new,
+            // encrypted one with the key already in the keyring.
+            drop(crate::store::Store::open_with(
+                paths,
+                crate::timeutil::system_clock(),
+                keys,
+            )?);
+            return Ok(format!(
+                "encryption was already on; a new encrypted database was created at {}",
+                db.display()
+            ));
+        }
         FileKind::Missing | FileKind::Empty => {
             // Nothing recorded yet: create the empty store, then encrypt it.
             drop(crate::store::Store::open_with(
-                &db,
+                paths,
                 crate::timeutil::system_clock(),
                 keys,
             )?);
@@ -437,7 +550,18 @@ fn encrypt_with(paths: &Paths, keys: &dyn Keyring, tamper: Tamper) -> Res<String
             return Err(format!("the keyring is not usable: {e}. Nothing was changed").into());
         }
     };
-    convert(&db, None, Some(&key), &|| Ok(Some(keys.lookup()?)), tamper)?;
+    // The choice is recorded before the database changes, so no crash can
+    // leave an encrypted file that a later loss would recreate as plaintext.
+    // A crash in between leaves a plain file with encryption on, which
+    // refuses to open and names both ways out.
+    mark_encrypted(&marker)
+        .map_err(|e| format!("could not record that encryption is on: {e}. Nothing was changed"))?;
+    if let Err(e) = convert(&db, None, Some(&key), &|| Ok(Some(keys.lookup()?)), tamper) {
+        if !was_on {
+            let _ = unmark_encrypted(&marker);
+        }
+        return Err(e);
+    }
     Ok(format!(
         "{} is now encrypted with SQLCipher. Its key is in your keyring as \"{}\"{}. \
          Losing that keyring entry makes the database unreadable.",
@@ -462,7 +586,16 @@ fn decrypt_with(paths: &Paths, keys: &dyn Keyring, keep_key: bool, tamper: Tampe
     paths.ensure()?;
     let _lock = exclusive(paths)?;
     let db = paths.db();
+    let marker = paths.encryption_marker();
     if file_kind(&db)? != FileKind::Encrypted {
+        if wants_encryption(&marker)? {
+            unmark_encrypted(&marker)?;
+            return Ok(format!(
+                "{} is not encrypted; encryption is off now, so the database stays plain. \
+                 The key in your keyring was left as it is.",
+                db.display()
+            ));
+        }
         return Err(format!("{} is not encrypted", db.display()).into());
     }
     let key = keys
@@ -470,6 +603,14 @@ fn decrypt_with(paths: &Paths, keys: &dyn Keyring, keep_key: bool, tamper: Tampe
         .map_err(|e| format!("the key could not be read: {e}. Nothing was changed"))?;
     convert(&db, Some(&key), None, &|| Ok(None), tamper)?;
     let mut msg = format!("{} is a plain SQLite file again.", db.display());
+    if let Err(e) = unmark_encrypted(&marker) {
+        // The plain file now refuses to open until this is settled.
+        return Err(format!(
+            "{msg} But turning encryption off failed ({}: {e}); run `omacortex decrypt` again",
+            marker.display()
+        )
+        .into());
+    }
     if keep_key {
         msg.push_str(" The key stays in your keyring, for any encrypted backup.");
     } else {
@@ -499,7 +640,7 @@ mod tests {
     const PLAIN_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/plain-sqlite.db");
 
     fn store(paths: &Paths, keys: &dyn Keyring) -> Res<Store> {
-        Store::open_with(&paths.db(), TestClock::new().clock(), keys)
+        Store::open_with(paths, TestClock::new().clock(), keys)
     }
 
     fn seeded(tag: &str) -> Paths {
@@ -725,6 +866,133 @@ mod tests {
         assert_eq!(listing(&p.data_dir), ["cortex.db"]);
     }
 
+    fn remove_db(p: &Paths) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(sibling(&p.db(), suffix));
+        }
+    }
+
+    fn mmap_size(conn: &Connection) -> i64 {
+        conn.pragma_query_value(None, "mmap_size", |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn encrypt_records_the_choice_outside_the_database_and_decrypt_clears_it() {
+        let p = seeded("marker");
+        let keys = FakeKeyring::default();
+        assert!(!p.encryption_marker().exists());
+        encrypt(&p, &keys).unwrap();
+        let marker = p.encryption_marker();
+        assert!(marker.starts_with(&p.state_dir), "{}", marker.display());
+        assert_eq!(
+            std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        decrypt(&p, &keys, false).unwrap();
+        assert!(!marker.exists(), "decrypt leaves encryption on");
+    }
+
+    #[test]
+    fn a_lost_encrypted_database_is_recreated_encrypted() {
+        let p = seeded("lost");
+        let keys = FakeKeyring::default();
+        encrypt(&p, &keys).unwrap();
+        remove_db(&p);
+
+        let s = store(&p, &keys).unwrap();
+        assert!(s.encrypted(), "a recreated store says it is plain");
+        s.add_event("note", "cli", "", "after the loss", "", None)
+            .unwrap();
+        drop(s);
+        assert_eq!(file_kind(&p.db()).unwrap(), FileKind::Encrypted);
+        let raw = std::fs::read(p.db()).unwrap();
+        assert!(!raw.windows(10).any(|w| w == b"after the "));
+        assert_eq!(store(&p, &keys).unwrap().export().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_lost_encrypted_database_without_its_key_is_not_recreated() {
+        let p = seeded("lostkey");
+        let keys = FakeKeyring::default();
+        encrypt(&p, &keys).unwrap();
+        remove_db(&p);
+        let e = store(&p, &FakeKeyring::default())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            e.contains("encryption is on") && e.contains("no omaCortex database key"),
+            "{e}"
+        );
+        assert_eq!(file_kind(&p.db()).unwrap(), FileKind::Missing);
+        // The daemon refuses the same way.
+        let cfg = crate::config::Config::with_settings(p.clone(), Default::default());
+        assert!(crate::daemon::Daemon::new(cfg, TestClock::new().clock()).is_err());
+        assert_eq!(file_kind(&p.db()).unwrap(), FileKind::Missing);
+    }
+
+    #[test]
+    fn a_plain_file_where_encryption_was_on_is_refused_until_the_user_chooses() {
+        let p = seeded("swapped");
+        let keys = FakeKeyring::default();
+        encrypt(&p, &keys).unwrap();
+        remove_db(&p);
+        std::fs::write(p.db(), PLAIN_FIXTURE).unwrap();
+
+        let e = store(&p, &keys).err().unwrap().to_string();
+        assert!(
+            e.contains("plain")
+                && e.contains("omacortex encrypt")
+                && e.contains("omacortex decrypt"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read(p.db()).unwrap(), PLAIN_FIXTURE);
+
+        // Choosing plain turns encryption off without touching the file.
+        let msg = decrypt(&p, &keys, true).unwrap();
+        assert!(msg.contains("encryption is off"), "{msg}");
+        assert!(!p.encryption_marker().exists());
+        assert_eq!(std::fs::read(p.db()).unwrap(), PLAIN_FIXTURE);
+        assert!(!store(&p, &keys).unwrap().encrypted());
+
+        // Choosing encrypted converts it and turns encryption back on.
+        encrypt(&p, &keys).unwrap();
+        assert!(p.encryption_marker().exists());
+        assert_eq!(file_kind(&p.db()).unwrap(), FileKind::Encrypted);
+    }
+
+    #[test]
+    fn encrypt_with_encryption_on_and_no_database_makes_an_encrypted_one() {
+        let p = seeded("fresh");
+        let keys = FakeKeyring::default();
+        encrypt(&p, &keys).unwrap();
+        remove_db(&p);
+        let msg = encrypt(&p, &keys).unwrap();
+        assert!(msg.contains("new encrypted database"), "{msg}");
+        assert!(store(&p, &keys).unwrap().encrypted());
+    }
+
+    #[test]
+    fn memory_mapping_is_only_for_a_plain_connection() {
+        let p = seeded("mmap");
+        let keys = FakeKeyring::default();
+        let marker = p.encryption_marker();
+        let plain = connect(&p.db(), &marker, &keys).unwrap();
+        assert_eq!(mmap_size(&plain.0), 256 << 20);
+        assert!(!plain.1);
+        drop(plain);
+        encrypt(&p, &keys).unwrap();
+        let enc = connect(&p.db(), &marker, &keys).unwrap();
+        assert_eq!(mmap_size(&enc.0), 0);
+        assert!(enc.1);
+        drop(enc);
+        remove_db(&p);
+        let fresh = connect(&p.db(), &marker, &keys).unwrap();
+        assert_eq!(mmap_size(&fresh.0), 0);
+        assert!(fresh.1);
+    }
+
     #[test]
     fn a_copy_with_missing_rows_is_never_renamed_into_place() {
         let p = seeded("counts");
@@ -742,6 +1010,10 @@ mod tests {
         assert!(e.contains("was not changed"), "{e}");
         assert_eq!(std::fs::read(p.db()).unwrap(), bytes);
         assert_eq!(listing(&p.data_dir), ["cortex.db"]);
+        assert!(
+            !p.encryption_marker().exists(),
+            "a failed encrypt leaves encryption on for a plain file"
+        );
 
         // The same on the way back, and the key is kept.
         encrypt(&p, &keys).unwrap();

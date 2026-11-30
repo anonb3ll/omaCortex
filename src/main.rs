@@ -1360,7 +1360,7 @@ fn doctor(as_json: bool) -> Res<i32> {
         Err(e) => add("local model", false, format!("optional: {e}"), ANCHOR_MODEL),
     }
     let db = cfg.paths.db();
-    let encrypted = crypt::is_encrypted(&db);
+    let encrypted = crypt::is_encrypted(&db) || cfg.paths.encryption_marker().exists();
     let paths = cfg.paths.clone();
     let opened = Cortex::open(cfg, timeutil::system_clock());
     match (&opened, encrypted) {

@@ -190,7 +190,7 @@ fn kinds(k: &[&str]) -> Vec<String> {
 impl Cortex {
     pub fn open(cfg: Config, clock: Clock) -> Res<Self> {
         cfg.paths.ensure()?;
-        let store = Arc::new(Store::open(&cfg.paths.db(), clock.clone())?);
+        let store = Arc::new(Store::open(&cfg.paths, clock.clone())?);
         let state = State::new(cfg.paths.clone(), clock.clone());
         let privacy = Privacy::from_settings(&cfg.settings.privacy);
         Ok(Self {

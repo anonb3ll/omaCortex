@@ -254,19 +254,30 @@ reads them back to check they were stored exactly, and copies the database
 into a SQLCipher file encrypted with that key. The copy is checked (SQLite's
 integrity check and the row count of every table) before it replaces the
 original. If any step fails, the original file is left as it was. The
-recorder must be stopped first; the command tells you how. The keyring is
+recorder must be stopped first; the command tells you how. Other programs
+that have the database open are checked for once, when the command starts:
+one that opens it while the copy is being made writes to the old file, and
+those writes are lost when the checked copy replaces it, so leave the panel
+and any MCP client closed until the command finishes. The keyring is
 reached with `secret-tool` (from libsecret), so that program must be
 installed.
 
 From then on every part of omaCortex (recorder, commands, panel, MCP
 server, browser connection) reads the key from the keyring when it opens
-the file. Whether the database is encrypted is decided by the file itself,
-not by a setting. When the key cannot be read, because the keyring is
-locked, no Secret Service is running, or the entry is gone, omaCortex
-stops with an error that names the cause. It does not start a new
-unencrypted file beside the encrypted one. `omacortex decrypt` reverses
-it and deletes the key from the keyring once the plain copy is checked and
-in place (`--keep-key` keeps it, for encrypted backups).
+the file. When the key cannot be read, because the keyring is locked, no
+Secret Service is running, or the entry is gone, omaCortex stops with an
+error that names the cause. It does not start a new unencrypted file beside
+the encrypted one.
+
+The choice is also recorded outside the database, in
+`~/.local/state/omacortex/encrypted` (an empty `0600` file), so that losing
+the database does not lose it. While that file exists, a missing database
+is recreated encrypted with the key from the keyring, or not at all when the
+key cannot be read, and a plain database in its place is refused until you
+choose: `omacortex encrypt` encrypts it, `omacortex decrypt` keeps it plain
+and turns encryption off. `omacortex decrypt` reverses encryption and
+deletes the key from the keyring once the plain copy is checked and in
+place (`--keep-key` keeps it, for encrypted backups).
 
 What it protects, and what it does not:
 
@@ -498,7 +509,10 @@ manager. *`secret-tool` is not installed*: install libsecret. *The keyring
 has no omaCortex database key*: the entry is gone, and without it the
 database cannot be decrypted; restore the keyring from a backup. *The key
 in the keyring does not open*: the entry holds a different key than the
-one the file was encrypted with.
+one the file was encrypted with. *A plain file, but encryption is on*: the
+database was replaced by an unencrypted one, for example from an old
+backup. Run `omacortex encrypt` to encrypt it, or `omacortex decrypt` to
+keep it plain and turn encryption off.
 
 <a id="troubleshooting-daemon"></a>
 

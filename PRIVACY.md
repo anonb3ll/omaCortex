@@ -64,8 +64,9 @@ because it does not trust what a browser extension sends.
 - If you encrypted it: its key, as one keyring entry labelled *omaCortex
   database key* (attributes `application=omacortex`, `item=database-key`)
   in your desktop's Secret Service keyring.
-- `~/.local/state/omacortex/`: consent, pause state, the daemon lock and a
-  control socket, all `0600` in a `0700` directory.
+- `~/.local/state/omacortex/`: consent, pause state, the daemon lock, a
+  control socket and, once you encrypt, the empty `encrypted` marker, all
+  `0600` in a `0700` directory.
 - If you installed meaning recall: `~/.local/share/omacortex/model/`, the
   model's two files (`model.safetensors`, `tokenizer.json`, about 30 MB),
   mode `0600` in a `0700` directory. They hold the public model and nothing
@@ -93,9 +94,13 @@ opens to a local program, and only the extension ids in that file may use it.
 
 Off by default. `omacortex encrypt` encrypts the database with SQLCipher
 using 32 random bytes kept in your Secret Service keyring; `omacortex
-decrypt` reverses it. The file itself says whether it is encrypted, and an
-encrypted file is never opened, or replaced by a new unencrypted one, when
-its key cannot be read. The key is handed to the keyring on the standard
+decrypt` reverses it. An encrypted file is never opened, or replaced by a
+new unencrypted one, when its key cannot be read. The choice is also kept
+outside the database, in `~/.local/state/omacortex/encrypted`: while that
+file exists, a lost database is recreated encrypted (or not at all, without
+the key), and a plain file put in its place is refused until you run
+`encrypt` or `decrypt`. Delete the database and that file together, and the
+next database is plain, as on a new install. The key is handed to the keyring on the standard
 input of `secret-tool`, never on a command line, and is never printed or
 logged.
 
@@ -112,6 +117,10 @@ What it does and does not do:
   remapping. Full-disk encryption is still the stronger first step.
 - Forgetting or losing the keyring entry makes the database unreadable, for
   you as well. There is no recovery without the key.
+- `encrypt` and `decrypt` check once, when they start, that no other
+  program has the database open. Anything written by a program that opens
+  it during the copy goes to the old file and is lost when the checked copy
+  replaces it.
 
 Neither encryption nor the `0600` file mode makes the database "secure";
 each narrows who can read it.
