@@ -34,6 +34,13 @@ timeline across every app, kept on your machine.
   password-manager web sites, workspaces you exclude, and files under
   `~/.ssh`, `~/.gnupg`, `~/.password-store` or with key-like names. An
   excluded window leaves a gap; it is not stored under another name.
+- **Paused while you share your screen.** Window capture stops while
+  Hyprland reports a screen share or screenshot, and resumes when it ends.
+  If the connection to Hyprland drops during a share and the stop is
+  missed, capture stays paused until Hyprland confirms that nothing is
+  being captured; it asks on reconnect and every 15 seconds while paused.
+  That needs Hyprland 0.57 or newer. On older versions capture stays paused
+  until the share's stop arrives or Hyprland or omaCortex restarts.
 - **Scrubbed:** e-mail addresses, API tokens and long secrets, and URL query
   strings are removed from every title before it is stored.
 - **You stay in control.** Pause from the bar (right-click), for an hour, or
