@@ -7,9 +7,11 @@ mod config;
 mod daemon;
 mod llm;
 mod mcp;
+mod meaning;
 mod privacy;
 mod recorder;
 mod sessions;
+mod sha256;
 mod state;
 mod store;
 mod timeutil;
@@ -256,6 +258,24 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Meaning recall: also find things by what they were about (optional model)
+    Meaning {
+        #[command(subcommand)]
+        action: MeaningCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum MeaningCmd {
+    /// Check the downloaded model files in DIR against the pinned sums and install them
+    Install { dir: std::path::PathBuf },
+    /// Whether the model is installed, and how many rows are indexed
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete the model and every stored vector
+    Remove,
 }
 
 #[derive(Subcommand)]
@@ -343,6 +363,9 @@ fn item_lines(i: &Item) -> String {
         timeutil::stamp(i.last_seen),
         i.title
     );
+    if let Some(how) = i.matched {
+        out.push_str(&format!("  [by {how}]"));
+    }
     if !i.location.is_empty() {
         out.push_str(&format!("\n{:20}{}  [id {}]", "", i.location, i.last_id));
     }
@@ -768,6 +791,10 @@ fn run(cmd: Cmd) -> Res<i32> {
             if r.widened {
                 read_as.push("nothing of that kind, so searched everything".into());
             }
+            let by_meaning = r.items.iter().filter(|i| i.matched.is_some()).count();
+            if by_meaning > 0 {
+                read_as.push(format!("{by_meaning} found by meaning, not by words"));
+            }
             println!("({})", read_as.join("; "));
             r.items.iter().for_each(|i| println!("{}", item_lines(i)));
             Ok(0)
@@ -1006,6 +1033,90 @@ fn run(cmd: Cmd) -> Res<i32> {
             Ok(0)
         }
         Cmd::Doctor { json } => doctor(json),
+        Cmd::Meaning { action } => meaning_command(action),
+    }
+}
+
+fn meaning_status(c: &Cortex) -> Res<Value> {
+    let dir = c.cfg.paths.model_dir();
+    let model = c.store.meaning_model();
+    let on = model.as_deref() == Some(meaning::MODEL_ID) && meaning::installed(&dir);
+    Ok(json!({
+        "installed": on,
+        "model": if on { model } else { None },
+        "dir": dir.display().to_string(),
+        "counts": c.store.meaning_counts()?,
+        "source": {
+            "repo": meaning::REPO,
+            "revision": meaning::REVISION,
+            "files": meaning::FILES.iter().map(|f| json!({"url": meaning::url(f), "sha256": f.sha256, "bytes": f.bytes})).collect::<Vec<_>>(),
+        },
+    }))
+}
+
+fn meaning_command(action: MeaningCmd) -> Res<i32> {
+    let c = open()?;
+    let dir = c.cfg.paths.model_dir();
+    match action {
+        MeaningCmd::Install { dir: from } => {
+            meaning::install_files(&from, &dir, &meaning::FILES)?;
+            let cleared = c.store.use_meaning_model(meaning::MODEL_ID)?;
+            if cleared > 0 {
+                println!("dropped {cleared} vector(s) from another model");
+            }
+            println!("installed {} in {}", meaning::MODEL_ID, dir.display());
+            let model = meaning::Model::load(&dir)?;
+            let n = meaning::index_pending(
+                &c.store,
+                &model,
+                meaning::MODEL_ID,
+                256,
+                std::time::Duration::ZERO,
+                &|| false,
+            );
+            let counts = c.store.meaning_counts()?;
+            println!(
+                "indexed {n} row(s); {} of {} library rows now have a vector",
+                counts.indexed, counts.library
+            );
+            Ok(0)
+        }
+        MeaningCmd::Status { json } => {
+            let s = meaning_status(&c)?;
+            if json {
+                print_json(&s);
+                return Ok(0);
+            }
+            let counts = &s["counts"];
+            if s["installed"] == true {
+                println!("meaning recall: on ({})", meaning::MODEL_ID);
+                println!("model:   {}", dir.display());
+                println!(
+                    "indexed: {} of {} library rows",
+                    counts["indexed"], counts["library"]
+                );
+            } else {
+                println!("meaning recall: off (no model installed; see README#meaning-recall)");
+                if counts["vectors"].as_i64().unwrap_or(0) > 0 {
+                    println!(
+                        "{} vector(s) are still stored; `omacortex meaning remove` deletes them",
+                        counts["vectors"]
+                    );
+                }
+            }
+            Ok(0)
+        }
+        MeaningCmd::Remove => {
+            // Vectors and the model marker go first, in one transaction, so a
+            // running indexer cannot write another vector after this.
+            let n = c.store.clear_meaning()?;
+            let had = meaning::remove_files(&dir)?;
+            println!(
+                "removed {}{n} vector(s)",
+                if had { "the model and " } else { "" }
+            );
+            Ok(0)
+        }
     }
 }
 
@@ -1106,12 +1217,14 @@ const ANCHOR_MODEL: &str = "troubleshooting-no-local-model";
 const ANCHOR_CONSENT: &str = "troubleshooting-consent";
 const ANCHOR_DAEMON: &str = "troubleshooting-daemon";
 const ANCHOR_DATABASE: &str = "troubleshooting-database-permissions";
+const ANCHOR_MEANING: &str = "meaning-recall";
 
 const FAIL_HYPRLAND: &str = "no running Hyprland instance";
 const FAIL_BUSCTL: &str = "missing";
 const FAIL_BROWSER: &str = "optional: run `omacortex browser install`";
 const FAIL_CONSENT: &str = "run `omacortex enable`";
 const FAIL_DAEMON: &str = "not running";
+const FAIL_MEANING: &str = "optional: no model installed (run `install.sh --meaning`)";
 
 /// Failure details name the README anchor for that check. Passing checks stay as they are.
 fn doctor_detail(ok: bool, detail: impl Into<String>, anchor: &str) -> String {
@@ -1222,6 +1335,23 @@ fn doctor(as_json: bool) -> Res<i32> {
         },
         ANCHOR_DAEMON,
     );
+    let m = meaning_status(&c)?;
+    let counts = &m["counts"];
+    add(
+        "meaning recall",
+        m["installed"] == true,
+        if m["installed"] == true {
+            format!(
+                "{}, {} of {} library rows indexed",
+                meaning::MODEL_ID,
+                counts["indexed"],
+                counts["library"]
+            )
+        } else {
+            FAIL_MEANING.into()
+        },
+        ANCHOR_MEANING,
+    );
     let mode = std::fs::metadata(c.cfg.paths.db())?.permissions().mode() & 0o777;
     add(
         "database permissions",
@@ -1315,6 +1445,7 @@ mod tests {
             seconds: 90.0,
             times: 1,
             last_id: 7,
+            matched: None,
         }
     }
 
@@ -1512,6 +1643,7 @@ mod tests {
             (FAIL_BROWSER, ANCHOR_BROWSER),
             (FAIL_CONSENT, ANCHOR_CONSENT),
             (FAIL_DAEMON, ANCHOR_DAEMON),
+            (FAIL_MEANING, ANCHOR_MEANING),
         ];
         for (detail, anchor) in static_failures {
             let msg = doctor_detail(false, detail, anchor);
@@ -1550,6 +1682,7 @@ mod tests {
             ANCHOR_CONSENT,
             ANCHOR_DAEMON,
             ANCHOR_DATABASE,
+            ANCHOR_MEANING,
         ] {
             assert!(
                 readme.contains(&format!("id=\"{anchor}\"")),

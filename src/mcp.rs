@@ -45,7 +45,7 @@ fn tools() -> Vec<Value> {
             "description": format!("Full-text search over window titles, apps, media, file names and notes. Every word must match (prefix match). Newest first. {UNTRUSTED}"),
             "inputSchema": {"type": "object", "properties": range(json!({"query": {"type": "string", "minLength": 1}, "kinds": kinds})), "required": ["query"], "additionalProperties": false}}),
         json!({"name": "omacortex_recall",
-            "description": format!("Find something the user saw, read, watched, listened to or opened, from a question in plain words, for example 'the substack article about interest rates last week' or 'youtube video on async rust yesterday'. Words such as video, article, song or file choose where to look, and a time phrase (yesterday, last tuesday, last week, 3 days ago, in october) chooses when. Returns distinct items, most recent first, each with when it was first and last seen, total time and how many times. 'match' says how exact the text match was (all-words, substring, any-word) and 'widened' that nothing of the asked kind matched so every kind was searched. Call this before asking the user to repeat a title. {UNTRUSTED}"),
+            "description": format!("Find something the user saw, read, watched, listened to or opened, from a question in plain words, for example 'the substack article about interest rates last week' or 'youtube video on async rust yesterday'. Words such as video, article, song or file choose where to look, and a time phrase (yesterday, last tuesday, last week, 3 days ago, in october) chooses when. Returns distinct items, most recent first, each with when it was first and last seen, total time and how many times. 'match' says how exact the text match was (all-words, substring, any-word) and 'widened' that nothing of the asked kind matched so every kind was searched. If the user installed the optional meaning model, items whose title is about the same thing without sharing its words are added, each marked with its own \"match\": \"meaning\"; the top-level 'match' still describes only the word match. Meaning matches are a supplement and can be loose. Call this before asking the user to repeat a title. {UNTRUSTED}"),
             "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1}, "limit": limit}, "required": ["query"], "additionalProperties": false}}),
         json!({"name": "omacortex_library",
             "description": format!("What the user watched, listened to and read, as distinct items with all sightings folded together, most recent first. Kept much longer than window history. Defaults to media and web pages; pass kinds to include files or notes, and query to filter. {UNTRUSTED}"),
@@ -598,6 +598,19 @@ mod tests {
         assert!(kinds.contains(&"focus") && kinds.contains(&"page"));
         assert!(call(&s, "omacortex_around", json!({})).0);
         assert!(call(&s, "omacortex_around", json!({"id": 999_999})).0);
+    }
+
+    #[test]
+    fn recall_explains_the_meaning_label() {
+        let (c, _) = seeded(Settings::default());
+        let tools = Server::new(&c).tools();
+        let recall = tools
+            .iter()
+            .find(|t| t["name"] == "omacortex_recall")
+            .unwrap();
+        let d = recall["description"].as_str().unwrap();
+        assert!(d.contains(r#""match": "meaning""#), "{d}");
+        assert!(d.contains("top-level 'match'"), "{d}");
     }
 
     #[test]
