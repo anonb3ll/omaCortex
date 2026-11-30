@@ -18,6 +18,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Fresh-install version resolution
         run: scripts/fresh-install-version-test.sh
+      - name: install.sh builds outside the plugin folder
+        run: scripts/install-build-test.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

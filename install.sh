@@ -140,10 +140,43 @@ require_build_tools() {
   done
 }
 
+# Cargo writes thousands of files while it builds. The Omarchy shell watches
+# every plugin folder and reloads the plugin on each write, so a build inside
+# the plugin folder floods the shell with reloads and can stall the desktop.
+# Build in the cache instead and copy only the finished binary into libexec/.
+build_target_dir() {
+  if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    printf '%s\n' "$CARGO_TARGET_DIR"
+  else
+    printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/omacortex/target"
+  fi
+}
+
 build() {
   require_build_tools
-  say "Building omacortex with cargo (a minute or two the first time)..."
-  (cd "$root" && cargo build --release --locked)
+  target_dir=$(build_target_dir)
+  case "$target_dir" in
+    /*) ;;
+    *) target_dir="$root/$target_dir" ;;
+  esac
+  case "$target_dir/" in
+    "$root"/*) say "warning: CARGO_TARGET_DIR is inside $root; the shell reloads the plugin on every file the build writes" >&2 ;;
+  esac
+  mkdir -p "$target_dir"
+  say "Building omacortex with cargo in $target_dir (a minute or two the first time)..."
+  (cd "$root" && CARGO_TARGET_DIR="$target_dir" cargo build --release --locked)
+  mkdir -p "$root/libexec"
+  # Rename into place so a running recorder keeps its old file and the shell
+  # sees one change, not a partly written binary.
+  install -m755 "$target_dir/release/omacortex" "$root/libexec/.omacortex.new"
+  mv -f "$root/libexec/.omacortex.new" "$root/libexec/omacortex"
+  # The launcher prefers target/release over libexec/. A binary left there by
+  # an older install.sh would shadow this build, so retire it.
+  if [ -e "$root/target/release/omacortex" ]; then
+    rm -f "$root/target/release/omacortex"
+    say "Removed the old in-tree build binary; delete $root/target to reclaim its space"
+  fi
+  say "Installed $root/libexec/omacortex"
 }
 
 # Print a release version without its leading v, or fail. Only

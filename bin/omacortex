@@ -1,6 +1,7 @@
 #!/bin/sh
 # omacortex launcher used by the shell plugin. Runs the recorder binary that
-# install.sh built (target/release) or downloaded (libexec/), else one on PATH.
+# install.sh installed (libexec/), a developer `cargo build --release`
+# (target/release), else one on PATH.
 set -eu
 self=$(readlink -f "$0")
 root=$(dirname "$(dirname "$self")")
