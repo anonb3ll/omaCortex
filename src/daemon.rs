@@ -4,10 +4,12 @@
 //! in threads, re-reads consent and pause state every two seconds, writes a
 //! heartbeat so a crash never leaves a span open forever, enforces the
 //! retention window, and listens on a private Unix socket for "away"/"back"
-//! reports from the shell plugin.
+//! reports from the shell plugin. When the optional meaning model is
+//! installed, a background thread embeds new library rows in small batches.
 
 use crate::collectors::{self, files::FilesCollector, hyprland, media};
 use crate::config::Config;
+use crate::meaning;
 use crate::privacy::Privacy;
 use crate::recorder::Recorder;
 use crate::state::State;
@@ -25,6 +27,9 @@ use std::time::Duration;
 const TICK: f64 = 2.0;
 const HEARTBEAT_EVERY: f64 = 30.0;
 const PURGE_EVERY: f64 = 3600.0;
+/// How often the meaning indexer looks for rows without a vector.
+const INDEX_EVERY: f64 = 60.0;
+const INDEX_BATCH: usize = 32;
 
 static SIGNALLED: AtomicBool = AtomicBool::new(false);
 
@@ -202,6 +207,21 @@ impl Daemon {
         }
         let d = self.clone();
         std::thread::Builder::new()
+            .name("meaning".into())
+            .spawn(move || {
+                // Give the sensors a head start, then index every minute.
+                let mut next = d.now() + 10.0;
+                while !d.stop.load(Ordering::Relaxed) {
+                    if d.now() >= next {
+                        d.index_meaning();
+                        next = d.now() + INDEX_EVERY;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            })
+            .ok();
+        let d = self.clone();
+        std::thread::Builder::new()
             .name("control".into())
             .spawn(move || {
                 if let Err(e) = d.serve_control() {
@@ -211,6 +231,35 @@ impl Daemon {
                 }
             })
             .ok();
+    }
+
+    /// One indexing pass: when the meaning model is installed and some
+    /// library rows have no vector, load the model, embed them in small
+    /// batches on this thread, and drop the model again so the daemon stays
+    /// small between passes. Returns how many vectors were stored.
+    pub fn index_meaning(&self) -> usize {
+        let dir = self.cfg.paths.model_dir();
+        if self.store.meaning_model().as_deref() != Some(meaning::MODEL_ID)
+            || !meaning::installed(&dir)
+            || self.store.unembedded(1).map_or(true, |r| r.is_empty())
+        {
+            return 0;
+        }
+        let model = match meaning::Model::load(&dir) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("omacortex: meaning recall: {e}");
+                return 0;
+            }
+        };
+        meaning::index_pending(
+            &self.store,
+            &model,
+            meaning::MODEL_ID,
+            INDEX_BATCH,
+            Duration::from_millis(50),
+            &|| self.stop.load(Ordering::Relaxed),
+        )
     }
 
     fn purge(&self, now: f64) {
@@ -362,6 +411,35 @@ mod tests {
         assert_eq!(mode, 0o600);
         d3.stop.store(true, Ordering::SeqCst);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn indexes_library_rows_only_while_the_model_is_installed() {
+        let c = TestClock::new();
+        let cfg = Config::with_settings(temp_paths("idx"), Settings::default());
+        let d = Daemon::new(cfg.clone(), c.clock()).unwrap();
+        d.store
+            .add_event("note", "cli", "", "borrow checking", "", None)
+            .unwrap();
+        d.store
+            .add_event("focus", "h", "kitty", "nvim", "", None)
+            .unwrap();
+        // No model: nothing happens, and no vector is written.
+        assert_eq!(d.index_meaning(), 0);
+        crate::meaning::tests::write_synthetic(&cfg.paths.model_dir());
+        // Files alone are not an install: `meaning install` marks the store.
+        assert_eq!(d.index_meaning(), 0);
+        d.store.use_meaning_model(meaning::MODEL_ID).unwrap();
+        assert_eq!(d.index_meaning(), 1);
+        assert_eq!(d.index_meaning(), 0);
+        d.store
+            .add_event("note", "cli", "", "sourdough", "", None)
+            .unwrap();
+        // Removing the model files stops indexing.
+        std::fs::remove_dir_all(cfg.paths.model_dir()).unwrap();
+        assert_eq!(d.index_meaning(), 0);
+        let counts = d.store.meaning_counts().unwrap();
+        assert_eq!((counts.indexed, counts.library), (1, 2));
     }
 
     #[test]

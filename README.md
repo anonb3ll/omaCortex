@@ -22,7 +22,9 @@ timeline across every app, kept on your machine.
 - **Local only.** One SQLite database in `~/.local/share/omacortex/`, mode
   `0600`, directory `0700`. omaCortex makes no network connections except to
   a model server on `127.0.0.1`; any other model endpoint is refused unless
-  you set `model.allow_remote = true`.
+  you set `model.allow_remote = true`. The optional
+  [meaning recall](#meaning-recall) model is a download you start; omacortex
+  never fetches it.
 - **Metadata, not content.** It records the focused window's app and title,
   the title of what is playing, and the paths of files you open. If you
   connect a browser, also the title, site, author and address of the pages
@@ -143,6 +145,7 @@ at the top of [`src/browser.rs`](src/browser.rs).
 | `omacortex export > history.jsonl` | Everything, as JSON lines |
 | `omacortex browser install` / `status` / `uninstall` | Connect a browser so pages are remembered |
 | `omacortex doctor` | Check sensors, model and permissions. A failed line points at [Requirements and troubleshooting](#requirements-and-troubleshooting) |
+| `omacortex meaning install DIR` / `status` / `remove` | Optional [meaning recall](#meaning-recall): install the downloaded model, check it, or delete it and every vector |
 
 Every read command takes `--json`.
 
@@ -157,6 +160,68 @@ many times and for how long.
 
 After a break, `omacortex now` and the panel also show what you were doing
 just before you stepped away, so you can pick the thread up again.
+
+<a id="meaning-recall"></a>
+
+### Meaning recall (optional)
+
+Keyword recall needs a word in common: *mindfulness* does not find
+*Meditation for anxiety*, nor *global warming* a talk called *Climate change
+and sea level rise*. With a small embedding model installed, `recall` also
+finds things whose title is about the same thing. It is a
+supplement, not a replacement. The model is a static embedding model,
+[potion-base-8M](https://huggingface.co/minishlab/potion-base-8M): it is tiny
+and fast, but models of its kind score well below large embedding models on
+retrieval, so meaning matches are a hint.
+
+- **Keyword first.** Everything the words find is still found, with the same
+  fields. Meaning only adds items and reorders the list (reciprocal rank
+  fusion). An item found only by meaning is marked `[by meaning]`, or
+  `"match": "meaning"` in JSON and over MCP. The top-level `match` still
+  says how the words matched.
+- **A floor.** A match must be at least 0.40 cosine-similar, so unrelated
+  titles stay out. Loose associations are missed too: *borrow checking*
+  scores 0.25 against *Understanding ownership in Rust*, below the floor
+  (*rust borrow checker* finds it, by its word and by meaning).
+- **The same filters.** Time phrases and words such as *video* or *file*
+  narrow both lists the same way.
+- **What is embedded:** the stored title of each thing you watched,
+  listened to, read, opened or noted, plus its artist, channel or author.
+  Window focus history is not embedded.
+- **Without the model** recall output is exactly what it was.
+
+omacortex never downloads anything. Install the model with:
+
+```bash
+./install.sh --meaning
+```
+
+That downloads two files from Hugging Face at a pinned revision, checks their
+sha256 and runs `omacortex meaning install`. To do it by hand, or to carry the
+files to a machine without network:
+
+```bash
+mkdir potion && cd potion
+curl -fLO https://huggingface.co/minishlab/potion-base-8M/resolve/bf8b056651a2c21b8d2565580b8569da283cab23/model.safetensors
+curl -fLO https://huggingface.co/minishlab/potion-base-8M/resolve/bf8b056651a2c21b8d2565580b8569da283cab23/tokenizer.json
+sha256sum model.safetensors tokenizer.json
+# f65d0f325faadc1e121c319e2faa41170d3fa07d8c89abd48ca5358d9a223de2  model.safetensors
+# e67e803f624fb4d67dea1c730d06e1067e1b14d830e2c2202569e3ef0f70bb50  tokenizer.json
+omacortex meaning install .
+```
+
+`meaning install` checks both files against sums compiled into omacortex,
+refuses any other file, copies them into `~/.local/share/omacortex/model/`
+(30 MB, mode `0600` in a `0700` directory) and indexes what you already
+have. After that the daemon indexes new rows in the background, a few at a
+time, about once a minute. `omacortex meaning status` shows how many rows have
+a vector. `omacortex meaning remove` deletes the model and every vector.
+
+Doctor reports the model as optional. Without it:
+
+```
+!!  meaning recall         optional: no model installed (run `install.sh --meaning`) (README#meaning-recall)
+```
 
 ## Local model
 
@@ -381,7 +446,7 @@ recently-used.xbel ─────┘                    ▲                    
   focus stops counting; media keeps counting, because you may be watching.
 - **Crash safety**: a heartbeat every 30 s closes any span a crash left open.
 
-One Rust binary (about 2.6 MB, linked only against libc) for the recorder,
+One Rust binary (about 3 MB, linked only against libc) for the recorder,
 CLI and MCP server, and QML for the panel. The daemon idles at about 5 MB of
 memory and no measurable CPU; it uses plain threads, no async runtime, no TLS
 stack and no D-Bus library. The database schema is the same one 0.1 wrote.

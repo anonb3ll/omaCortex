@@ -3,7 +3,8 @@
 //! Everything lives under the XDG base directories of the current user:
 //!
 //! - config: `$XDG_CONFIG_HOME/omacortex/config.toml` (optional)
-//! - data:   `$XDG_DATA_HOME/omacortex/cortex.db` (the activity store)
+//! - data:   `$XDG_DATA_HOME/omacortex/cortex.db` (the activity store) and
+//!   `model/` (the optional meaning-recall model)
 //! - state:  `$XDG_STATE_HOME/omacortex/` (consent, pause, daemon lock, control socket)
 //!
 //! The data and state directories are created 0700 and the database 0600.
@@ -221,6 +222,10 @@ impl Paths {
     }
     pub fn db(&self) -> PathBuf {
         self.data_dir.join("cortex.db")
+    }
+    /// The embedding model for meaning recall, once installed.
+    pub fn model_dir(&self) -> PathBuf {
+        self.data_dir.join("model")
     }
     pub fn consent_file(&self) -> PathBuf {
         self.state_dir.join("consent.json")

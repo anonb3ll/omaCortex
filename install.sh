@@ -8,6 +8,9 @@
 #   ./install.sh --download    require the prebuilt release binary
 #   ./install.sh --systemd     also run the recorder as a systemd user service
 #                              (only if you do not enable the shell plugin)
+#   ./install.sh --meaning     download the optional meaning-recall model from
+#                              Hugging Face (pinned revision, sha256-checked)
+#                              and install it; run after installing omacortex
 #   ./install.sh --uninstall
 #
 # Building needs Rust 1.89 or newer and a C compiler (cc, gcc, or clang).
@@ -40,13 +43,41 @@ uninstall() {
   say "Your history is untouched. Delete it with: rm -rf ~/.local/share/omacortex ~/.local/state/omacortex"
 }
 
+# The meaning-recall model: potion-base-8M at one fixed revision. omacortex
+# itself never downloads anything; `omacortex meaning install` checks these
+# same sums, which are compiled into it, before it copies the files.
+meaning_repo="minishlab/potion-base-8M"
+meaning_rev="bf8b056651a2c21b8d2565580b8569da283cab23"
+meaning_sum_model=f65d0f325faadc1e121c319e2faa41170d3fa07d8c89abd48ca5358d9a223de2
+meaning_sum_vocab=e67e803f624fb4d67dea1c730d06e1067e1b14d830e2c2202569e3ef0f70bb50
+
+install_meaning() {
+  [ -x "$root/bin/omacortex" ] || die "bin/omacortex is missing"
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  for file in model.safetensors tokenizer.json; do
+    case "$file" in
+      model.safetensors) expected=$meaning_sum_model ;;
+      *) expected=$meaning_sum_vocab ;;
+    esac
+    say "Downloading $file ($meaning_repo at ${meaning_rev%"${meaning_rev#????????}"})..."
+    curl -fsSL --proto '=https' -o "$tmp/$file" \
+      "https://huggingface.co/$meaning_repo/resolve/$meaning_rev/$file" ||
+      die "download failed: $file"
+    actual=$(sha256sum "$tmp/$file" | cut -d' ' -f1)
+    [ "$expected" = "$actual" ] || die "checksum mismatch for $file"
+  done
+  "$root/bin/omacortex" meaning install "$tmp"
+}
+
 for arg in "$@"; do
   case "$arg" in
     --uninstall) uninstall; exit 0 ;;
     --build) mode=build ;;
     --download) mode=download ;;
     --systemd) systemd=yes ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    --meaning) install_meaning; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) die "unknown option: $arg" ;;
   esac
 done
