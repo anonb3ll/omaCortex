@@ -2,9 +2,11 @@
 //
 // It sends the address (without its query string), the title, the site, the
 // author and how long the page was in the foreground to the omaCortex program
-// on this computer, over Chrome's native messaging. It makes no network
+// on this computer, over the browser's native messaging. It makes no network
 // requests, reads no page text and does not run in private windows.
 import * as Visit from "./visit.js"
+// Firefox promises results on `browser`; Chromium-family browsers on `chrome`.
+const ext = globalThis.browser ?? globalThis.chrome
 
 const HOST = "io.github.anonb3ll.omacortex"
 const ALARM = "omacortex-tick"
@@ -20,7 +22,7 @@ function serial(work) {
 }
 
 async function isEnabled() {
-  const stored = await chrome.storage.local.get("enabled")
+  const stored = await ext.storage.local.get("enabled")
   return stored.enabled !== false
 }
 
@@ -28,14 +30,14 @@ async function isEnabled() {
 async function currentPage() {
   let tab = null
   try {
-    const win = await chrome.windows.getLastFocused()
-    if (win && win.focused) [tab] = await chrome.tabs.query({ active: true, windowId: win.id })
+    const win = await ext.windows.getLastFocused()
+    if (win && win.focused) [tab] = await ext.tabs.query({ active: true, windowId: win.id })
   } catch (e) {
     tab = null
   }
   if (!tab) {
     // A video playing while another app has focus is still being watched.
-    const playing = await chrome.tabs.query({ active: true, audible: true })
+    const playing = await ext.tabs.query({ active: true, audible: true })
     tab = playing[0] || null
   }
   if (!tab || tab.incognito || !tab.url) return null
@@ -44,7 +46,7 @@ async function currentPage() {
 
 async function pageMeta(tabId) {
   try {
-    return await chrome.tabs.sendMessage(tabId, { type: "omacortex-meta" })
+    return await ext.tabs.sendMessage(tabId, { type: "omacortex-meta" })
   } catch (e) {
     return null // pages opened before the extension was loaded have no content script
   }
@@ -60,14 +62,14 @@ async function deliver(state, pending) {
     let reply = null
     let error
     try {
-      reply = await chrome.runtime.sendNativeMessage(HOST, { v: 1, type: "page", source: "companion", ...message })
+      reply = await ext.runtime.sendNativeMessage(HOST, { v: 1, type: "page", source: "companion", ...message })
     } catch (e) {
       error = String((e && e.message) || e)
     }
     const at = Date.now()
     const host = { ok: !!reply?.ok, reply, error: error || "", at }
     if (!reply || reply.retryable === true) {
-      await chrome.storage.session.set({ host, retryAt: at + RETRY_DELAY_MS })
+      await ext.storage.session.set({ host, retryAt: at + RETRY_DELAY_MS })
       return
     }
     pending.shift()
@@ -80,17 +82,17 @@ async function deliver(state, pending) {
       if (stale(state.visit)) state = Visit.emptyState()
       pending = pending.filter(item => !stale(item.message))
     }
-    await chrome.storage.session.set({ state, pending, host, retryAt: 0 })
+    await ext.storage.session.set({ state, pending, host, retryAt: 0 })
   }
 }
 
 async function update(step) {
   const now = Date.now()
   if (!(await isEnabled())) {
-    await chrome.storage.session.set({ state: Visit.emptyState(), pending: [], retryAt: 0 })
+    await ext.storage.session.set({ state: Visit.emptyState(), pending: [], retryAt: 0 })
     return
   }
-  const stored = await chrome.storage.session.get(["state", "pending", "retryAt"])
+  const stored = await ext.storage.session.get(["state", "pending", "retryAt"])
   let state = stored.state || Visit.emptyState()
   let send = []
   if (step === "tick") {
@@ -102,7 +104,7 @@ async function update(step) {
     ;({ state, send } = Visit.tick(state, now))
   } else {
     const page = await currentPage()
-    const idle = await chrome.idle.queryState(300)
+    const idle = await ext.idle.queryState(300)
     const away = !page || idle === "locked" || (idle === "idle" && !page.audible)
     if (!away && state.visit && state.visit.tabId === page.tabId && state.visit.url === Visit.minimizeUrl(page.url)) {
       state = Visit.setMeta(state, page.tabId, await pageMeta(page.tabId))
@@ -119,7 +121,7 @@ async function update(step) {
     else pending.push({ message, queuedAt: now })
   }
   pending = pending.slice(-MAX_PENDING_REPORTS)
-  await chrome.storage.session.set({ state, pending })
+  await ext.storage.session.set({ state, pending })
   if (now >= (stored.retryAt || 0)) await deliver(state, pending)
 }
 
@@ -127,17 +129,17 @@ function refresh() {
   return serial(() => update("refresh"))
 }
 
-chrome.tabs.onActivated.addListener(refresh)
-chrome.tabs.onRemoved.addListener(refresh)
-chrome.tabs.onUpdated.addListener((tabId, change) => {
+ext.tabs.onActivated.addListener(refresh)
+ext.tabs.onRemoved.addListener(refresh)
+ext.tabs.onUpdated.addListener((tabId, change) => {
   if (change.url || change.title || change.audible !== undefined || change.status === "complete") refresh()
 })
-chrome.windows.onFocusChanged.addListener(refresh)
-chrome.idle.onStateChanged.addListener(refresh)
-chrome.storage.onChanged.addListener((changes, area) => {
+ext.windows.onFocusChanged.addListener(refresh)
+ext.idle.onStateChanged.addListener(refresh)
+ext.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.enabled) refresh()
 })
-chrome.alarms.onAlarm.addListener((alarm) => {
+ext.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== ALARM) return
   // Re-check what is in front first (focus changes are sometimes missed), then count the minute.
   refresh()
@@ -145,9 +147,9 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 })
 
 async function start() {
-  if (!(await chrome.alarms.get(ALARM))) chrome.alarms.create(ALARM, { periodInMinutes: 1 })
+  if (!(await ext.alarms.get(ALARM))) ext.alarms.create(ALARM, { periodInMinutes: 1 })
   refresh()
 }
-chrome.runtime.onInstalled.addListener(start)
-chrome.runtime.onStartup.addListener(start)
+ext.runtime.onInstalled.addListener(start)
+ext.runtime.onStartup.addListener(start)
 start()

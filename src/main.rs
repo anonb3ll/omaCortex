@@ -272,10 +272,10 @@ enum Cmd {
 enum BrowserCmd {
     /// Let the omaCortex extension (and any --extension-id) talk to omaCortex
     Install {
-        /// Also allow this extension id (32 letters, from chrome://extensions)
+        /// Also allow this extension id (32 letters from chrome://extensions, or a Firefox add-on id)
         #[arg(long)]
         extension_id: Vec<String>,
-        /// Only these browsers: chromium, chrome, brave, vivaldi, edge
+        /// Only these browsers: chromium, chrome, brave, vivaldi, edge, firefox
         #[arg(long)]
         browser: Vec<String>,
     },
@@ -1055,18 +1055,19 @@ fn run(cmd: Cmd) -> Res<i32> {
 }
 
 fn browser_command(action: BrowserCmd) -> Res<i32> {
-    let base = browser::config_base();
+    let dirs = browser::Dirs::current();
     match action {
         BrowserCmd::Install {
             extension_id,
             browser,
         } => {
             let program = browser::host_program();
-            let written = browser::install(&base, &program, &extension_id, &browser)?;
+            let written = browser::install(&dirs, &program, &extension_id, &browser)?;
             if written.is_empty() {
                 eprintln!(
-                    "no Chromium-family browser found under {}; name one with --browser",
-                    base.display()
+                    "no supported browser found under {} or {}; name one with --browser",
+                    dirs.config.display(),
+                    dirs.home.join(".mozilla").display()
                 );
                 return Ok(1);
             }
@@ -1074,21 +1075,32 @@ fn browser_command(action: BrowserCmd) -> Res<i32> {
                 println!("wrote {}", path.display());
             }
             println!("The browser will start: {}", program.display());
-            match browser::extension_dir() {
-                Some(dir) => println!(
+            let dir = browser::extension_dir();
+            let folder = dir.as_ref().map_or_else(
+                || "the `extension` folder of the omaCortex plugin".to_string(),
+                |d| d.display().to_string(),
+            );
+            let firefox = written
+                .iter()
+                .any(|p| p.starts_with(dirs.home.join(".mozilla")));
+            if written.len() > usize::from(firefox) {
+                println!(
                     "Now load the extension: open chrome://extensions, turn on Developer mode, \
-                     choose \"Load unpacked\" and pick\n  {}",
-                    dir.display()
-                ),
-                None => println!(
-                    "Now load the extension from the `extension` folder of the omaCortex plugin."
-                ),
+                     choose \"Load unpacked\" and pick\n  {folder}"
+                );
+            }
+            if firefox {
+                println!(
+                    "In Firefox: open about:debugging#/runtime/this-firefox, choose \
+                     \"Load Temporary Add-on\" and pick manifest.json in\n  {folder}\n\
+                     Firefox forgets a temporary add-on when it restarts (README#troubleshooting-browser)."
+                );
             }
             println!("Pages are recorded only while omaCortex is recording (`omacortex status`).");
             Ok(0)
         }
         BrowserCmd::Uninstall => {
-            let removed = browser::uninstall(&base);
+            let removed = browser::uninstall(&dirs);
             for path in &removed {
                 println!("removed {}", path.display());
             }
@@ -1098,7 +1110,7 @@ fn browser_command(action: BrowserCmd) -> Res<i32> {
             Ok(0)
         }
         BrowserCmd::Status { json } => {
-            let all = browser::status(&base);
+            let all = browser::status(&dirs);
             if json {
                 print_json(&all);
                 return Ok(0);
@@ -1113,7 +1125,7 @@ fn browser_command(action: BrowserCmd) -> Res<i32> {
                 println!("{:<9} {state}", s.browser);
             }
             if !all.iter().any(|s| s.present || s.installed) {
-                println!("no Chromium-family browser found");
+                println!("no supported browser found");
             }
             Ok(0)
         }
@@ -1210,7 +1222,7 @@ fn doctor(as_json: bool) -> Res<i32> {
         },
         ANCHOR_BUSCTL,
     );
-    let connected: Vec<String> = browser::status(&browser::config_base())
+    let connected: Vec<String> = browser::status(&browser::Dirs::current())
         .into_iter()
         .filter(|s| s.installed && s.program_ok)
         .map(|s| s.browser)
@@ -1330,10 +1342,7 @@ fn browser_host() -> i32 {
 }
 
 fn main() {
-    if std::env::args()
-        .nth(1)
-        .is_some_and(|a| a.starts_with("chrome-extension://"))
-    {
+    if browser::started_by_browser(&std::env::args().collect::<Vec<_>>()) {
         std::process::exit(browser_host());
     }
     let cli = Cli::parse();
