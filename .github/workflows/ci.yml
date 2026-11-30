@@ -145,13 +145,17 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # The gate matches identifiers by digest in scripts/identity-gate.mjs.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Scan introduced commits for credentials
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: bash scripts/secret-scan.sh git "$HEAD_SHA" "$BASE_SHA"
-      - name: Fixture rejects a planted Gmail commit
+      - name: Identity gate suite (sample digests, wiring guard)
         run: scripts/identity-gate-test.sh
       - name: Tracked files
         run: scripts/identity-gate.sh files
