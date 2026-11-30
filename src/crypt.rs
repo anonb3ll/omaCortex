@@ -64,10 +64,6 @@ pub fn file_kind(path: &Path) -> std::io::Result<FileKind> {
     })
 }
 
-pub fn is_encrypted(path: &Path) -> bool {
-    matches!(file_kind(path), Ok(FileKind::Encrypted))
-}
-
 fn private(path: &Path) {
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
 }
@@ -142,7 +138,13 @@ pub fn connect(path: &Path, marker: &Path, keys: &dyn Keyring) -> Res<(Connectio
             if !wanted {
                 // An encrypted file found with encryption off: a database
                 // brought in from elsewhere. Record the choice it implies.
-                let _ = mark_encrypted(marker);
+                if let Err(e) = mark_encrypted(marker) {
+                    eprintln!(
+                        "omacortex: could not record that encryption is on ({}: {e}). \
+                         If this database is lost, a new one would be created unencrypted",
+                        marker.display()
+                    );
+                }
             }
             Ok((conn, true))
         }
@@ -590,11 +592,12 @@ fn decrypt_with(paths: &Paths, keys: &dyn Keyring, keep_key: bool, tamper: Tampe
     if file_kind(&db)? != FileKind::Encrypted {
         if wants_encryption(&marker)? {
             unmark_encrypted(&marker)?;
-            return Ok(format!(
-                "{} is not encrypted; encryption is off now, so the database stays plain. \
-                 The key in your keyring was left as it is.",
+            let mut msg = format!(
+                "{} is not encrypted; encryption is off now, so the database stays plain.",
                 db.display()
-            ));
+            );
+            forget_key(keys, keep_key, &mut msg);
+            return Ok(msg);
         }
         return Err(format!("{} is not encrypted", db.display()).into());
     }
@@ -611,18 +614,23 @@ fn decrypt_with(paths: &Paths, keys: &dyn Keyring, keep_key: bool, tamper: Tampe
         )
         .into());
     }
+    forget_key(keys, keep_key, &mut msg);
+    Ok(msg)
+}
+
+/// Delete the key from the keyring, unless `keep_key`, and say what happened.
+fn forget_key(keys: &dyn Keyring, keep_key: bool, msg: &mut String) {
     if keep_key {
         msg.push_str(" The key stays in your keyring, for any encrypted backup.");
-    } else {
-        match keys.clear() {
-            Ok(()) => msg.push_str(" Its key was removed from your keyring."),
-            Err(e) => msg.push_str(&format!(
-                " Removing its key from your keyring failed ({e}); the entry is \"{}\".",
-                keyring::LABEL
-            )),
-        }
+        return;
     }
-    Ok(msg)
+    match keys.clear() {
+        Ok(()) => msg.push_str(" Its key was removed from your keyring."),
+        Err(e) => msg.push_str(&format!(
+            " Removing its key from your keyring failed ({e}); the entry is \"{}\".",
+            keyring::LABEL
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -952,6 +960,8 @@ mod tests {
         // Choosing plain turns encryption off without touching the file.
         let msg = decrypt(&p, &keys, true).unwrap();
         assert!(msg.contains("encryption is off"), "{msg}");
+        assert!(msg.contains("stays in your keyring"), "{msg}");
+        assert!(keys.stored.borrow().is_some(), "--keep-key keeps it");
         assert!(!p.encryption_marker().exists());
         assert_eq!(std::fs::read(p.db()).unwrap(), PLAIN_FIXTURE);
         assert!(!store(&p, &keys).unwrap().encrypted());
@@ -960,6 +970,30 @@ mod tests {
         encrypt(&p, &keys).unwrap();
         assert!(p.encryption_marker().exists());
         assert_eq!(file_kind(&p.db()).unwrap(), FileKind::Encrypted);
+    }
+
+    #[test]
+    fn turning_encryption_off_over_a_plain_file_honours_keep_key() {
+        let p = seeded("plainoff");
+        let keys = FakeKeyring::default();
+        encrypt(&p, &keys).unwrap();
+        remove_db(&p);
+        std::fs::write(p.db(), PLAIN_FIXTURE).unwrap();
+        let msg = decrypt(&p, &keys, false).unwrap();
+        assert!(msg.contains("removed from your keyring"), "{msg}");
+        assert!(keys.stored.borrow().is_none());
+        assert!(!p.encryption_marker().exists());
+        assert_eq!(std::fs::read(p.db()).unwrap(), PLAIN_FIXTURE);
+    }
+
+    #[test]
+    fn an_encrypted_file_brought_in_records_that_encryption_is_on() {
+        let p = seeded("import");
+        let keys = FakeKeyring::default();
+        encrypt(&p, &keys).unwrap();
+        std::fs::remove_file(p.encryption_marker()).unwrap();
+        drop(store(&p, &keys).unwrap());
+        assert!(p.encryption_marker().exists());
     }
 
     #[test]

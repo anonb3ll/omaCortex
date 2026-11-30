@@ -1282,8 +1282,134 @@ fn doctor_detail(ok: bool, detail: impl Into<String>, anchor: &str) -> String {
     }
 }
 
-fn doctor(as_json: bool) -> Res<i32> {
+type Check = (String, bool, String);
+
+/// Doctor's rows about the database: encryption, consent, the recorder,
+/// meaning recall and the file's permissions. A database that cannot be
+/// opened because it is encrypted, or because encryption is on, is a row,
+/// not an error, so the rest of the report still prints.
+fn database_checks(cfg: Config) -> Res<Vec<Check>> {
     use std::os::unix::fs::PermissionsExt;
+    let mut checks: Vec<Check> = Vec::new();
+    let mut add = |name: &str, ok: bool, detail: String, anchor: &str| {
+        checks.push((name.into(), ok, doctor_detail(ok, detail, anchor)));
+    };
+    let db = cfg.paths.db();
+    let kind = crypt::file_kind(&db)?;
+    let marked = cfg.paths.encryption_marker().exists();
+    let encrypted = marked || kind == crypt::FileKind::Encrypted;
+    let paths = cfg.paths.clone();
+    let opened = Cortex::open(cfg, timeutil::system_clock());
+    let file = match kind {
+        crypt::FileKind::Encrypted => "the database file is encrypted",
+        crypt::FileKind::Missing => "the database file is missing and was not recreated",
+        crypt::FileKind::Empty | crypt::FileKind::Plain => "the database file is plain",
+    };
+    match (&opened, encrypted) {
+        (Ok(_), true) => add(
+            "encryption",
+            true,
+            "on: SQLCipher, key read from the keyring".into(),
+            ANCHOR_ENCRYPTION,
+        ),
+        (Err(e), true) => add(
+            "encryption",
+            false,
+            format!(
+                "{}; {file}: {e}",
+                if marked {
+                    "encryption is on"
+                } else {
+                    "encryption is not recorded as on"
+                }
+            ),
+            ANCHOR_ENCRYPTION,
+        ),
+        (_, false) => add(
+            "encryption",
+            true,
+            "off: plain SQLite file (`omacortex encrypt`)".into(),
+            ANCHOR_ENCRYPTION,
+        ),
+    }
+    let consent = match &opened {
+        Ok(c) => c.state.read().consent,
+        Err(_) => {
+            state::State::new(paths.clone(), timeutil::system_clock())
+                .read()
+                .consent
+        }
+    };
+    add(
+        "consent",
+        consent,
+        if consent {
+            "enabled".into()
+        } else {
+            FAIL_CONSENT.into()
+        },
+        ANCHOR_CONSENT,
+    );
+    let running = daemon::is_running(&paths);
+    add(
+        "daemon",
+        running,
+        if running {
+            "running".into()
+        } else {
+            FAIL_DAEMON.into()
+        },
+        ANCHOR_DAEMON,
+    );
+    if let Ok(c) = &opened {
+        let m = meaning_status(c)?;
+        let counts = &m["counts"];
+        add(
+            "meaning recall",
+            m["installed"] == true,
+            if m["installed"] == true {
+                format!(
+                    "{}, {} of {} library rows indexed",
+                    meaning::MODEL_ID,
+                    counts["indexed"],
+                    counts["library"]
+                )
+            } else {
+                FAIL_MEANING.into()
+            },
+            ANCHOR_MEANING,
+        );
+    } else {
+        add(
+            "meaning recall",
+            false,
+            "unknown: the database did not open".into(),
+            ANCHOR_MEANING,
+        );
+    }
+    // Absent only when encryption is on and the key could not be read; the
+    // encryption row says so.
+    match std::fs::metadata(&db) {
+        Ok(m) => {
+            let mode = m.permissions().mode() & 0o777;
+            add(
+                "database permissions",
+                mode == 0o600,
+                format!("{} {mode:o}", db.display()),
+                ANCHOR_DATABASE,
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if let (Err(_), false) = (&opened, encrypted) {
+        // A plain file that does not open is a real failure, as before.
+        opened?;
+    }
+    Ok(checks)
+}
+
+fn doctor(as_json: bool) -> Res<i32> {
     let cfg = Config::load();
     let mut checks: Vec<(String, bool, String)> = Vec::new();
     let mut add = |name: &str, ok: bool, detail: String, anchor: &str| {
@@ -1359,91 +1485,7 @@ fn doctor(as_json: bool) -> Res<i32> {
         ),
         Err(e) => add("local model", false, format!("optional: {e}"), ANCHOR_MODEL),
     }
-    let db = cfg.paths.db();
-    let encrypted = crypt::is_encrypted(&db) || cfg.paths.encryption_marker().exists();
-    let paths = cfg.paths.clone();
-    let opened = Cortex::open(cfg, timeutil::system_clock());
-    match (&opened, encrypted) {
-        (Ok(_), true) => add(
-            "encryption",
-            true,
-            "on: SQLCipher, key read from the keyring".into(),
-            ANCHOR_ENCRYPTION,
-        ),
-        (Err(e), true) => add("encryption", false, e.to_string(), ANCHOR_ENCRYPTION),
-        (_, false) => add(
-            "encryption",
-            true,
-            "off: plain SQLite file (`omacortex encrypt`)".into(),
-            ANCHOR_ENCRYPTION,
-        ),
-    }
-    let consent = match &opened {
-        Ok(c) => c.state.read().consent,
-        Err(_) => {
-            state::State::new(paths.clone(), timeutil::system_clock())
-                .read()
-                .consent
-        }
-    };
-    add(
-        "consent",
-        consent,
-        if consent {
-            "enabled".into()
-        } else {
-            FAIL_CONSENT.into()
-        },
-        ANCHOR_CONSENT,
-    );
-    let running = daemon::is_running(&paths);
-    add(
-        "daemon",
-        running,
-        if running {
-            "running".into()
-        } else {
-            FAIL_DAEMON.into()
-        },
-        ANCHOR_DAEMON,
-    );
-    if let Ok(c) = &opened {
-        let m = meaning_status(c)?;
-        let counts = &m["counts"];
-        add(
-            "meaning recall",
-            m["installed"] == true,
-            if m["installed"] == true {
-                format!(
-                    "{}, {} of {} library rows indexed",
-                    meaning::MODEL_ID,
-                    counts["indexed"],
-                    counts["library"]
-                )
-            } else {
-                FAIL_MEANING.into()
-            },
-            ANCHOR_MEANING,
-        );
-    } else {
-        add(
-            "meaning recall",
-            false,
-            "unknown: the database did not open".into(),
-            ANCHOR_MEANING,
-        );
-    }
-    let mode = std::fs::metadata(&db)?.permissions().mode() & 0o777;
-    add(
-        "database permissions",
-        mode == 0o600,
-        format!("{} {mode:o}", db.display()),
-        ANCHOR_DATABASE,
-    );
-    if let (Err(_), false) = (&opened, encrypted) {
-        // A plain file that does not open is a real failure, as before.
-        opened?;
-    }
+    checks.extend(database_checks(cfg)?);
     if as_json {
         print_json(
             &checks
@@ -1717,6 +1759,32 @@ mod tests {
         let rest = &readme[start + marker.len()..];
         let end = rest.find("<a id=\"").unwrap_or(rest.len());
         &rest[..end]
+    }
+
+    #[test]
+    fn doctor_reports_a_lost_encrypted_database_instead_of_failing() {
+        let p = crate::recorder::tests::temp_paths("doctor-lost");
+        p.ensure().unwrap();
+        std::fs::write(p.encryption_marker(), "").unwrap();
+        let cfg = Config::with_settings(p.clone(), Default::default());
+        // The keyring is unreachable in tests, as a locked one would be.
+        let rows = database_checks(cfg).unwrap();
+        let (_, ok, detail) = rows
+            .iter()
+            .find(|(n, ..)| n == "encryption")
+            .expect("an encryption row");
+        assert!(!ok);
+        assert!(
+            detail.contains("encryption is on") && detail.contains("missing"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("README#troubleshooting-encryption"),
+            "{detail}"
+        );
+        assert!(rows.iter().any(|(n, ..)| n == "consent"));
+        assert!(!rows.iter().any(|(n, ..)| n == "database permissions"));
+        assert!(!p.db().exists(), "doctor created a database");
     }
 
     #[test]
