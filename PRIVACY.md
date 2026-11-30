@@ -63,8 +63,10 @@ because it does not trust what a browser extension sends.
   control socket, all `0600` in a `0700` directory.
 - If you ran `omacortex browser install`: one small file per browser,
   `NativeMessagingHosts/io.github.anonb3ll.omacortex.json` in that
-  browser's config directory. It names the omacortex program and the
-  extension ids allowed to start it, and holds nothing else.
+  browser's config directory, or for Firefox
+  `~/.mozilla/native-messaging-hosts/io.github.anonb3ll.omacortex.json`.
+  It names the omacortex program and the extension ids allowed to start it,
+  and holds nothing else.
   `omacortex browser uninstall` removes it.
 
 Nothing is synced, uploaded or sent anywhere. The only network traffic is to
