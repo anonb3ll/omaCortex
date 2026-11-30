@@ -33,7 +33,11 @@ scanner output, and rejects a checkout-local `.gitleaksignore`.
 To check a branch locally, run
 `bash scripts/secret-scan.sh git HEAD origin/main`.
 
-`install.sh --build` compiles the release binary. `install.sh --download`
+`install.sh --build` compiles the release binary in
+`~/.cache/omacortex/target` (or `$CARGO_TARGET_DIR`) and copies it to
+`libexec/`. It never builds inside the plugin folder: the Omarchy shell reloads
+a plugin on every file written there, so an in-tree build floods it with
+reloads. `install.sh --download`
 fetches the GitHub release that matches `version` in `Cargo.toml` and checks
 its sha256. Use `--download` when you want to try the published binary rather
 than a local build.
