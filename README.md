@@ -103,7 +103,7 @@ you want the recorder as a systemd user service without the shell plugin
 A window title says "Some talk - YouTube - Chromium". It does not say which
 video, whose channel, or that you had it in front of you for forty minutes.
 The small extension in [`extension/`](extension) does, for Chromium, Chrome,
-Brave, Vivaldi and Edge:
+Brave, Vivaldi, Edge and Firefox:
 
 ```bash
 omacortex browser install     # lets the extension talk to omaCortex
@@ -111,9 +111,12 @@ omacortex browser path        # the folder to load in the next step
 ```
 
 Then open `chrome://extensions`, turn on *Developer mode*, choose *Load
-unpacked* and pick that folder. `omacortex browser status` shows which
-browsers are connected, and the extension's toolbar button shows whether
-pages are being remembered.
+unpacked* and pick that folder. In Firefox, open
+`about:debugging#/runtime/this-firefox`, choose *Load Temporary Add-on* and
+pick `manifest.json` in that folder (see
+[Firefox](#troubleshooting-browser) for what "temporary" means).
+`omacortex browser status` shows which browsers are connected, and the
+extension's toolbar button shows whether pages are being remembered.
 
 The extension sends the page's address without its query string, its title,
 site name, author and whether it is an article or a video, plus how long it
@@ -280,12 +283,22 @@ the check passes and shows `0 player(s) on the bus`.
 
 ### Firefox and other browsers
 
-Page capture speaks Chromium's native messaging. Chromium, Chrome, Brave,
-Vivaldi and Edge work, after `omacortex browser install` and loading the
-unpacked extension. Firefox is not supported: its native-messaging hosts
-live in a different directory and use a different manifest, and omaCortex
-does not install one. Doctor will not list Firefox. With no Chromium-family
-browser connected it reports:
+Page capture uses the browser's native messaging. Chromium, Chrome, Brave,
+Vivaldi and Edge work after `omacortex browser install` and loading the
+unpacked extension. So does Firefox 128 or newer: `omacortex browser install`
+writes its host file to `~/.mozilla/native-messaging-hosts/` (Firefox's own
+place, not `~/.config`), allowing only the omaCortex add-on.
+
+Release Firefox runs only add-ons Mozilla has signed, and this one is not
+signed yet. Loaded from `about:debugging` it works until Firefox restarts,
+and then has to be loaded again. Firefox Developer Edition and Nightly can
+keep it: set `xpinstall.signatures.required` to `false` in `about:config`,
+zip the extension folder and install the zip from `about:addons`. Firefox
+may ask you to let the add-on read pages on all sites. Without that it still
+records the address and title, but not the site name, author or whether the
+page is an article or a video.
+
+With no browser connected, doctor reports:
 
 ```
 !!  browser pages          optional: run `omacortex browser install` (README#troubleshooting-browser)
@@ -389,9 +402,28 @@ recently-used.xbel ─────┘                    ▲                    
 - **Crash safety**: a heartbeat every 30 s closes any span a crash left open.
 
 One Rust binary (about 2.6 MB, linked only against libc) for the recorder,
-CLI and MCP server, and QML for the panel. The daemon idles at about 5 MB of
-memory and no measurable CPU; it uses plain threads, no async runtime, no TLS
-stack and no D-Bus library. The database schema is the same one 0.1 wrote.
+CLI and MCP server, and QML for the panel. It uses plain threads, no async
+runtime, no TLS stack and no D-Bus library. The database schema is the same
+one 0.1 wrote.
+
+### Resource budget
+
+Measured with 0.3.3 on a 4-core Omarchy desktop, recording windows, media
+and files every day for 11 days:
+
+| | |
+|---|---|
+| CPU | 13 s in 10 hours of running, 0.04% of one core on average |
+| Memory | 6.7 MB resident, 7.2 MB at most, 4 threads |
+| Disk | 1.9 MB for 11 days: about 180 KB and 740 rows a day |
+| Network | none, unless you ask the local model for a summary |
+
+SQLite also keeps a write-ahead log next to the database, which it reuses
+at about 4 MB. Recorders that keep screenshots or video report figures
+like 180 MB of disk an hour, or 5-20% CPU; omaCortex keeps names and times
+instead. To measure your own
+recorder, run `scripts/resource-budget.sh`. It reads `/proc`, the file
+sizes, and row counts and dates from the database, never a title.
 
 ## Develop
 

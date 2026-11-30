@@ -1,3 +1,5 @@
+// Firefox promises results on `browser`; Chromium-family browsers on `chrome`.
+const ext = globalThis.browser ?? globalThis.chrome
 const HOST = "io.github.anonb3ll.omacortex"
 const state = document.getElementById("state")
 const detail = document.getElementById("detail")
@@ -9,11 +11,11 @@ function show(headline, more) {
 }
 
 async function check() {
-  const stored = await chrome.storage.local.get("enabled")
+  const stored = await ext.storage.local.get("enabled")
   enabled.checked = stored.enabled !== false
   if (!enabled.checked) return show("Off in this browser", "Tick the box to remember pages again.")
   try {
-    const reply = await chrome.runtime.sendNativeMessage(HOST, { v: 1, type: "status" })
+    const reply = await ext.runtime.sendNativeMessage(HOST, { v: 1, type: "status" })
     if (!reply || !reply.ok) return show("omaCortex answered with an error", reply && reply.error)
     if (!reply.capture) return show("Browser pages are turned off", "capture.browser is false in the omaCortex config.")
     if (!reply.consent) return show("omaCortex is not recording yet", "Start it from the bar panel or run: omacortex enable")
@@ -25,7 +27,7 @@ async function check() {
 }
 
 enabled.addEventListener("change", async () => {
-  await chrome.storage.local.set({ enabled: enabled.checked })
+  await ext.storage.local.set({ enabled: enabled.checked })
   check()
 })
 check()

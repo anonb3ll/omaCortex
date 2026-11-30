@@ -87,8 +87,9 @@
     }
   }
 
-  if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
-    chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  const ext = typeof browser !== "undefined" ? browser : typeof chrome !== "undefined" ? chrome : null
+  if (ext && ext.runtime && ext.runtime.onMessage) {
+    ext.runtime.onMessage.addListener((message, sender, reply) => {
       if (message && message.type === "omacortex-meta") reply(readMeta(document, location))
     })
   }
