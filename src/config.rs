@@ -233,6 +233,12 @@ impl Paths {
     pub fn pause_file(&self) -> PathBuf {
         self.state_dir.join("pause.json")
     }
+    /// Present while the user wants the database encrypted. It lives
+    /// outside the data directory so that losing the database does not lose
+    /// the choice: see `crypt::connect`.
+    pub fn encryption_marker(&self) -> PathBuf {
+        self.state_dir.join("encrypted")
+    }
     pub fn lock_file(&self) -> PathBuf {
         self.state_dir.join("daemon.lock")
     }

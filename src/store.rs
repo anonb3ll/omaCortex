@@ -13,14 +13,12 @@
 //! keeps the wall-clock time of its latest report. Forgetting a time window
 //! matches a page on whichever is later.
 
+use crate::config::Paths;
 use crate::timeutil::Clock;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
-use std::fs::OpenOptions;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
 use std::sync::Mutex;
 
 pub const KINDS: [&str; 6] = ["focus", "media", "page", "file", "note", "marker"];
@@ -288,27 +286,33 @@ pub struct Store {
     conn: Mutex<Connection>,
     path: Option<String>,
     clock: Clock,
+    encrypted: bool,
 }
 
 type Res<T> = rusqlite::Result<T>;
 
 impl Store {
-    pub fn open(path: &Path, clock: Clock) -> Res<Self> {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // Create the file 0600 before SQLite opens it.
-        let _ = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path);
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        let conn = Connection::open(path)?;
-        // Read pages in place rather than copying them: a meaning-recall
-        // scan reads every stored vector, and this halves its time.
-        conn.pragma_update(None, "mmap_size", 256i64 << 20)?;
-        Self::init(conn, Some(path.to_string_lossy().into_owned()), clock)
+    /// Open the database in `paths`: a plain file as it is, an encrypted one
+    /// with its key from the desktop keyring (see `crypt`).
+    pub fn open(paths: &Paths, clock: Clock) -> crate::api::Res<Self> {
+        Self::open_with(paths, clock, &crate::keyring::SecretTool::system())
+    }
+
+    pub fn open_with(
+        paths: &Paths,
+        clock: Clock,
+        keys: &dyn crate::keyring::Keyring,
+    ) -> crate::api::Res<Self> {
+        let db = paths.db();
+        let (conn, encrypted) = crate::crypt::connect(&db, &paths.encryption_marker(), keys)?;
+        let mut s = Self::init(conn, Some(db.to_string_lossy().into_owned()), clock)?;
+        s.encrypted = encrypted;
+        Ok(s)
+    }
+
+    /// Whether this connection is encrypted. False for an in-memory store.
+    pub fn encrypted(&self) -> bool {
+        self.encrypted
     }
 
     #[cfg(test)]
@@ -327,6 +331,7 @@ impl Store {
             conn: Mutex::new(conn),
             path,
             clock,
+            encrypted: false,
         })
     }
 
@@ -1069,6 +1074,7 @@ impl Store {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1101,14 +1107,12 @@ pub mod tests {
 
     #[test]
     fn database_file_is_private() {
-        let dir = std::env::temp_dir().join(format!("oc-store-{}", std::process::id()));
-        let db = dir.join("x/cortex.db");
-        Store::open(&db, TestClock::new().clock()).unwrap();
+        let p = crate::recorder::tests::temp_paths("private");
+        Store::open(&p, TestClock::new().clock()).unwrap();
         assert_eq!(
-            std::fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(p.db()).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1640,9 +1644,9 @@ pub mod tests {
     #[test]
     #[ignore = "a timing check; run in release"]
     fn meaning_scan_over_100k_vectors() {
-        let dir = std::env::temp_dir().join(format!("oc-scan-{}", std::process::id()));
+        let p = crate::recorder::tests::temp_paths("scan");
         let c = TestClock::new();
-        let s = Store::open(&dir.join("cortex.db"), c.clock()).unwrap();
+        let s = Store::open(&p, c.clock()).unwrap();
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut unit = || {
             let v: Vec<f32> = (0..256)
@@ -1692,7 +1696,7 @@ pub mod tests {
             some.len()
         );
         drop(s);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(p.data_dir.parent().unwrap()).unwrap();
         if !cfg!(debug_assertions) {
             assert!(times[2] < 50.0, "median {:.1} ms", times[2]);
         }

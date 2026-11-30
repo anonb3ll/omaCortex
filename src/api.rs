@@ -10,7 +10,6 @@ use crate::store::{Item, Query, Row, Store, Usage};
 use crate::timeutil::{self, Clock, clock, day_bounds, human_duration, iso_opt};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::fs::OpenOptions;
 use std::sync::{Arc, Mutex};
 
 pub const SYSTEM_SUMMARY: &str = "You turn a person's computer activity log into a short, plain summary for them. \
@@ -191,7 +190,7 @@ fn kinds(k: &[&str]) -> Vec<String> {
 impl Cortex {
     pub fn open(cfg: Config, clock: Clock) -> Res<Self> {
         cfg.paths.ensure()?;
-        let store = Arc::new(Store::open(&cfg.paths.db(), clock.clone())?);
+        let store = Arc::new(Store::open(&cfg.paths, clock.clone())?);
         let state = State::new(cfg.paths.clone(), clock.clone());
         let privacy = Privacy::from_settings(&cfg.settings.privacy);
         Ok(Self {
@@ -238,20 +237,7 @@ impl Cortex {
     }
 
     pub fn daemon_running(&self) -> bool {
-        let Ok(f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.cfg.paths.lock_file())
-        else {
-            return false;
-        };
-        match f.try_lock() {
-            Ok(()) => {
-                let _ = f.unlock();
-                false
-            }
-            Err(_) => true,
-        }
+        crate::daemon::is_running(&self.cfg.paths)
     }
 
     pub fn status(&self) -> Res<Value> {
@@ -273,6 +259,7 @@ impl Cortex {
             "rows": stats.rows,
             "oldest": iso_opt(stats.oldest),
             "db_bytes": stats.bytes,
+            "encrypted": self.store.encrypted(),
             "config_error": self.cfg.error,
         }))
     }

@@ -48,6 +48,9 @@ jobs:
           cargo build --release --locked
           bin/omacortex --version
           bin/omacortex status
+          # A new database is a plain SQLite file; encryption is opt-in.
+          bin/omacortex status | grep -qx 'database: plain SQLite file (`omacortex encrypt` encrypts it)'
+          bin/omacortex status --json | jq -e '.encrypted == false'
           bin/omacortex panel-json | jq -e '.status.consent == false'
           printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
             | bin/omacortex mcp | jq -s -e '.[1].result.tools | length == 11'
@@ -56,6 +59,23 @@ jobs:
           printf '\x1e\x00\x00\x00{"v":1,"type":"status"}       ' \
             | bin/omacortex chrome-extension://kifhcmopbipadknlobfmidehjfgamjdl/ | tail -c +5 | jq -e '.ok and .consent == false'
           ls -l target/release/omacortex
+
+  # The release builds aarch64 only on a tag. Build it here too, so a change
+  # to the compiled-in C code (SQLite, SQLCipher, OpenSSL) is caught first.
+  aarch64:
+    name: aarch64 release build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: |
+          cargo build --release --locked
+          ls -l target/release/omacortex
+          ldd target/release/omacortex
+          ! ldd target/release/omacortex | grep -E 'libcrypto|libssl|libsqlite'
 
   # Install the published release the way a machine without Rust does.
   # Doctor is expected to miss Hyprland here; the job asserts that documented
