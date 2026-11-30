@@ -1,5 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import * as Visit from "../extension/visit.js"
 
 globalThis.__omacortexTest = {}
@@ -198,4 +199,67 @@ test("on YouTube the channel comes from the page, not from stale tags", () => {
   })
   assert.equal(readMeta(fakeDoc({ meta: { author: "Stale" } }), watch).author, "")
   assert.equal(readMeta(fakeDoc({}), { hostname: "www.youtube.com", pathname: "/feed/subscriptions" }).content, "page")
+})
+
+test("in Firefox the companion talks through the promise-based browser namespace", async (t) => {
+  const listeners = {}
+  const event = name => ({ addListener: fn => { listeners[name] = fn } })
+  let now = T0
+  let tab = { id: 1, url: "https://example.com/one", title: "One" }
+  const session = {}
+  const sent = []
+  t.mock.method(Date, "now", () => now)
+  globalThis.browser = {
+    storage: {
+      onChanged: event("setting"),
+      local: { get: async () => ({}) },
+      session: {
+        get: async () => structuredClone(session),
+        set: async values => Object.assign(session, structuredClone(values))
+      }
+    },
+    windows: { onFocusChanged: event("focus"), getLastFocused: async () => ({ id: 1, focused: true }) },
+    tabs: {
+      onActivated: event("activate"), onRemoved: event("removed"), onUpdated: event("updated"),
+      query: async () => [tab], sendMessage: async () => null
+    },
+    idle: { onStateChanged: event("idle"), queryState: async () => "active" },
+    alarms: { onAlarm: event("alarm"), get: async () => ({}) },
+    runtime: {
+      onInstalled: event("install"), onStartup: event("startup"),
+      sendNativeMessage: async (host, message) => {
+        sent.push({ host, message })
+        return { ok: true, stored: true, recording: true }
+      }
+    }
+  }
+  // Firefox also defines `chrome`; the companion must not depend on it.
+  globalThis.chrome = new Proxy({}, { get: () => { throw new Error("chrome.* used in Firefox") } })
+  t.after(() => { delete globalThis.browser; delete globalThis.chrome })
+
+  await import("../extension/background.js?firefox")
+  await listeners.activate()
+  now += 15_000
+  tab = { id: 2, url: "https://example.com/two?q=secret", title: "Two" }
+  await listeners.activate()
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].host, "io.github.anonb3ll.omacortex")
+  assert.equal(sent[0].message.url, "https://example.com/one")
+  assert.equal(sent[0].message.seconds, 15)
+})
+
+test("one manifest loads in Chromium-family browsers and in Firefox", () => {
+  const manifest = JSON.parse(readFileSync(new URL("../extension/manifest.json", import.meta.url), "utf8"))
+  // Chromium starts the service worker; Firefox ignores it and runs the same file as an event page.
+  assert.deepEqual(manifest.background, { service_worker: "background.js", scripts: ["background.js"], type: "module" })
+  assert.equal(manifest.manifest_version, 3)
+  assert.equal(manifest.incognito, "not_allowed")
+  // No network reach: no host permissions, no request interception.
+  assert.deepEqual(manifest.permissions, ["tabs", "nativeMessaging", "idle", "alarms", "storage"])
+  assert.equal(manifest.host_permissions, undefined)
+  // The Firefox id is the one `omacortex browser install` allows.
+  const rust = readFileSync(new URL("../src/browser.rs", import.meta.url), "utf8")
+  const allowed = rust.match(/pub const FIREFOX_COMPANION_ID: &str = "([^"]+)";/)[1]
+  assert.equal(manifest.browser_specific_settings.gecko.id, allowed)
+  assert.match(manifest.browser_specific_settings.gecko.strict_min_version, /^\d+\.\d+$/)
 })
