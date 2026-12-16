@@ -740,7 +740,14 @@ pub mod tests {
     #[ignore = "needs the real model in OMACORTEX_MEANING_MODEL"]
     fn tune_floor_with_the_real_model() {
         let dir = std::env::var_os("OMACORTEX_MEANING_MODEL").expect("OMACORTEX_MEANING_MODEL");
-        let m = Model::load(Path::new(&dir)).unwrap();
+        let dir = Path::new(&dir);
+        // Check cached files too, before parsing either the weights or vocabulary.
+        for file in &FILES {
+            let sum = crate::sha256::file_hex(&dir.join(file.name)).unwrap();
+            assert_eq!(sum, file.sha256, "unexpected SHA-256 for {}", file.name);
+        }
+        let m = Model::load(dir).unwrap();
+        tokenizer::tests::assert_reference_ids(&m.tok);
         // For checking against model2vec's own output.
         if let Some(out) = std::env::var_os("OMACORTEX_MEANING_DUMP") {
             let v: Vec<Vec<f32>> = FIXTURE_DOCS.iter().map(|d| m.embed(d)).collect();

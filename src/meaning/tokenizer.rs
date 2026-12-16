@@ -241,7 +241,7 @@ impl WordPiece {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     include!("tokenizer_reference.rs");
@@ -257,6 +257,10 @@ mod tests {
             .map(|(t, id)| ((*t).to_string(), *id))
             .collect();
         let wp = WordPiece::new(vocab, "[UNK]").unwrap();
+        assert_reference_ids(&wp);
+    }
+
+    pub(in crate::meaning) fn assert_reference_ids(wp: &WordPiece) {
         for (text, want) in REFERENCE_IDS {
             assert_eq!(wp.encode(text), *want, "{text:?}");
         }

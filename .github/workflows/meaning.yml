@@ -1,0 +1,55 @@
+name: meaning recall
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A group keeps only one running and one pending run. Supersede old PR
+# revisions, but give each main commit its own group so no merge is skipped.
+concurrency:
+  group: meaning-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  real-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      OMACORTEX_MEANING_MODEL: ${{ github.workspace }}/.ci-model
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Read the model revision from the installer
+        id: model
+        run: |
+          revision=$(sed -n 's/^meaning_rev="\([a-f0-9]\{40\}\)"$/\1/p' install.sh)
+          [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: weights
+        with:
+          path: ${{ env.OMACORTEX_MEANING_MODEL }}
+          key: potion-base-8M-${{ steps.model.outputs.revision }}
+      - name: Fetch pinned weights and vocabulary
+        if: steps.weights.outputs.cache-hit != 'true'
+        env:
+          REVISION: ${{ steps.model.outputs.revision }}
+        run: |
+          mkdir -p "$OMACORTEX_MEANING_MODEL"
+          for file in model.safetensors tokenizer.json; do
+            curl -fsSL --proto '=https' --retry 3 --max-time 120 \
+              "https://huggingface.co/minishlab/potion-base-8M/resolve/$REVISION/$file" \
+              -o "$OMACORTEX_MEANING_MODEL/$file"
+          done
+      - name: Verify both hashes, reference token IDs and recall threshold
+        shell: bash
+        run: |
+          cargo test --locked --release --bin omacortex meaning::tests::tune_floor_with_the_real_model \
+            -- --ignored --exact --nocapture | tee "$RUNNER_TEMP/meaning-test.log"
+          # Cargo succeeds with zero matches if the test is renamed or removed.
+          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/meaning-test.log"
